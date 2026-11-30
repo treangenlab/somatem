@@ -4,7 +4,8 @@
 Run bounded iterative MAG binning, score each candidate with Pigeon, and select
 the best per-binner candidates for optional DAS Tool consensus.
 
-This script is intended to be called by a single Nextflow module when users opt
+The multi_binner entry point directly passes one set per binner to DAS Tool.
+The iterative entry point is called by a Nextflow module when users opt
 into iterative binning. It keeps the loop logic in Python, where stopping rules
 and per-binner trajectories are easier to express safely than in DSL2 dataflow.
 
@@ -25,6 +26,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
@@ -610,22 +612,18 @@ def write_selection_outputs(args: argparse.Namespace, records: List[Dict[str, An
     return select_out
 
 
-def run_dastool(args: argparse.Namespace, selection_out: Path, log_handle) -> Path:
+def dastool_options(args):
+    return ["--write_bins", "--write_bin_evals", *split_args(args.dastool_args)]
+
+
+def run_dastool(args: argparse.Namespace, candidates: Iterable[Tuple[str, Path]], log_handle) -> Optional[Path]:
     consensus = args.outdir / "consensus"
     ensure_dir(consensus)
     table_paths: List[Path] = []
     labels: List[str] = []
 
-    selected_rows = selected_dirs(selection_out / "selected_iterations.tsv")
-    if not selected_rows:
-        raise SystemExit("DAS Tool consensus requested, but no selected binner outputs were available.")
-
-    for row in selected_rows:
-        label = row["binner"]
-        bins_dir = Path(row["selected_bins_dir"])
+    for label, bins_dir in candidates:
         normalized_bins = consensus / "normalized_bins" / label
-        if not fasta_files(bins_dir):
-            raise SystemExit(f"Selected bins directory for {label} is empty: {bins_dir}")
         normalize_bins_for_dastool(bins_dir, normalized_bins)
         table = consensus / f"{label}.contigs2bin.tsv"
         n_contigs = write_contigs2bin_table(normalized_bins, table)
@@ -635,16 +633,17 @@ def run_dastool(args: argparse.Namespace, selection_out: Path, log_handle) -> Pa
             f"wrote {n_contigs} contig-to-bin rows for {label} to {table}",
         )
         if n_contigs == 0:
-            raise SystemExit(f"Selected bins directory for {label} had no FASTA records: {bins_dir}")
+            continue
         table_paths.append(table)
         labels.append(label)
 
     if not table_paths:
-        raise SystemExit("DAS Tool consensus requested, but no contig-to-bin tables were created.")
+        log_note(log_handle, consensus, "no candidate assignments for DAS Tool")
+        return None
 
     assembly_for_dastool = uncompressed_fasta_for_dastool(
         args.assembly,
-        consensus / f"{args.sample_id}.assembly.fa",
+        consensus / "normalized_bins" / f"{args.sample_id}.assembly.fa",
     )
     if assembly_for_dastool != args.assembly:
         log_note(log_handle, consensus, f"decompressed assembly for DAS Tool to {assembly_for_dastool}")
@@ -655,11 +654,13 @@ def run_dastool(args: argparse.Namespace, selection_out: Path, log_handle) -> Pa
         "-l", ",".join(labels),
         "-c", str(assembly_for_dastool),
         "-o", str(consensus / args.sample_id),
-        "--write_bins",
+        *dastool_options(args),
     ]
-    cmd.extend(split_args(args.dastool_args))
     run_command(cmd, consensus, log_handle)
     bins = consensus / f"{args.sample_id}_DASTool_bins"
+    for fasta in fasta_files(bins):
+        if not any(sequence for _, sequence in iter_fasta(fasta)):
+            raise ValueError(f"DAS Tool emitted an empty consensus FASTA: {fasta}")
     return bins
 
 
@@ -695,7 +696,9 @@ def write_contigs2bin_table(bins_dir: Path, table: Path) -> int:
     with open(table, "w") as handle:
         for fasta in fasta_files(bins_dir):
             bin_label = bin_label_from_fasta(fasta)
-            for contig, _sequence in iter_fasta(fasta):
+            for contig, sequence in iter_fasta(fasta):
+                if not sequence:
+                    continue
                 handle.write(f"{contig}\t{bin_label}\n")
                 n_contigs += 1
     return n_contigs
@@ -929,9 +932,11 @@ def write_iterative_report(args: argparse.Namespace,
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run bounded iterative MAG binning and Pigeon-based selection."
+        description="Recover MAGs with single-pass consensus or iterative Pigeon selection."
     )
-    parser.add_argument("--gfa", required=True, type=Path)
+    parser.add_argument("--mode", choices=["pigeon", "multi_binner"], default="pigeon")
+    parser.add_argument("--workflow-process", help="Write Nextflow versions.yml for this process")
+    parser.add_argument("--gfa", type=Path)
     parser.add_argument("--assembly", required=True, type=Path)
     parser.add_argument("--bam", required=True, type=Path)
     parser.add_argument("--outdir", required=True, type=Path)
@@ -976,16 +981,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dastool-args", default="--search_engine diamond")
     args = parser.parse_args()
 
-    if args.max_iterations < 1:
+    if args.mode == "pigeon" and args.max_iterations < 1:
         raise SystemExit("--max-iterations must be at least 1")
     if args.threads < 1:
         raise SystemExit("--threads must be at least 1")
-    if args.seed_step < 1:
+    if args.mode == "pigeon" and args.seed_step < 1:
         raise SystemExit("--seed-step must be at least 1")
-    for label, path in [("--gfa", args.gfa), ("--assembly", args.assembly), ("--bam", args.bam)]:
+    if args.mode == "pigeon" and args.gfa is None:
+        parser.error("--gfa is required for pigeon")
+    for label, path in [("--assembly", args.assembly), ("--bam", args.bam)]:
         if not path.exists():
             raise SystemExit(f"{label} does not exist: {path}")
-    args.gfa = args.gfa.resolve()
+    if args.gfa is not None:
+        if not args.gfa.is_file():
+            parser.error(f"--gfa does not exist: {args.gfa}")
+        args.gfa = args.gfa.resolve()
     args.assembly = args.assembly.resolve()
     args.bam = args.bam.resolve()
     args.outdir = args.outdir.resolve()
@@ -994,23 +1004,69 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def main():
-    args = parse_args()
-    ensure_dir(args.outdir)
+RUNNERS = {"semibin2": run_semibin2, "metabat2": run_metabat2, "vamb": run_vamb}
+
+
+def write_memberships(writer, bins_dir, prefix):
+    """Write one row per contig, keeping only one bin's lengths in memory."""
+    stats = {}
+    for fasta in fasta_files(bins_dir):
+        bin_id = bin_label_from_fasta(fasta)
+        if bin_id in stats:
+            raise ValueError(f"Duplicate bin ID {bin_id!r} in {bins_dir}")
+        lengths = []
+        for contig, seq in iter_fasta(fasta):
+            if seq:
+                lengths.append(len(seq))
+                writer.writerow([*prefix, bin_id, contig, len(seq)])
+        if lengths:
+            size = sum(lengths)
+            cumulative = 0
+            for n50 in sorted(lengths, reverse=True):
+                cumulative += n50
+                if 2 * cumulative >= size:
+                    break
+            stats[bin_id] = {"size_bp": size, "contigs": len(lengths), "n50_bp": n50}
+    return stats
+
+
+def run_candidate(args, binner, iteration, target, directory, log, attempts, assignments):
+    ensure_dir(directory)
+    attempt = {"binner": binner, "pass": iteration, "status": "started", "candidate_bins": None,
+               "seed": iteration_seed(getattr(args, f"{binner}_seed"), iteration, args.seed_step)}
+    attempts.append(attempt)
+    try:
+        bins_dir = RUNNERS[binner](args, iteration, target, directory, log)
+    except subprocess.CalledProcessError as exc:
+        attempt.update(status="binner_failed", exit_code=exc.returncode, candidate_bins=None)
+        log_note(log, directory, str(exc))
+        return None
+    stats = write_memberships(assignments, bins_dir, [args.sample_id, args.mode, binner, iteration])
+    attempt.update(status="ok" if stats else "no_bins", candidate_bins=len(stats))
+    return bins_dir if stats else None
+
+
+@contextmanager
+def command_log(outdir):
+    with (outdir / "command_log.tsv").open("w") as log:
+        log.write("cwd\tcommand\n")
+        yield log
+
+
+def run_single_pass(args, binners, attempts, assignments):
+    candidates = []
+    with command_log(args.outdir) as log:
+        for binner in binners:
+            directory = args.outdir / "candidates" / binner
+            bins = run_candidate(args, binner, 1, args.assembly, directory, log, attempts, assignments)
+            if bins:
+                candidates.append((binner, bins))
+        return run_dastool(args, candidates, log) is not None
+
+
+def run_iterative(args, binners, attempts, assignments):
     candidates_root = args.outdir / "candidates"
-    ensure_dir(candidates_root)
     final_bins = args.outdir / "final_bins"
-
-    binners = [b.strip() for b in args.binners.split(",") if b.strip()]
-    runners = {
-        "semibin2": run_semibin2,
-        "metabat2": run_metabat2,
-        "vamb": run_vamb,
-    }
-    unknown = sorted(set(binners) - set(runners))
-    if unknown:
-        raise SystemExit(f"Unknown binner(s): {', '.join(unknown)}")
-
     records: List[Dict[str, Any]] = []
     metrics_by_binner: Dict[str, List[Path]] = {binner: [] for binner in binners}
     best_score_by_binner: Dict[str, Optional[float]] = {binner: None for binner in binners}
@@ -1018,9 +1074,7 @@ def main():
     target_fasta_by_binner: Dict[str, Path] = {binner: args.assembly for binner in binners}
     active = set(binners)
 
-    command_log = args.outdir / "command_log.tsv"
-    with open(command_log, "w") as log_handle:
-        log_handle.write("cwd\tcommand\n")
+    with command_log(args.outdir) as log_handle:
         for iteration in range(1, args.max_iterations + 1):
             if not active:
                 break
@@ -1028,7 +1082,6 @@ def main():
                 if binner not in active:
                     continue
                 candidate_dir = candidates_root / binner / f"iter_{iteration:02d}"
-                ensure_dir(candidate_dir)
                 target_fasta = target_fasta_by_binner[binner]
                 if (
                     binner in BAM_REFERENCE_MATCH_BINNER
@@ -1042,23 +1095,12 @@ def main():
                         "does not match BAM reference set",
                     )
                     continue
-                try:
-                    bins_dir = runners[binner](args, iteration, target_fasta, candidate_dir, log_handle)
-                except subprocess.CalledProcessError as exc:
-                    mark_binner_stopped(records, active, binner, "binner_failed")
-                    log_note(
-                        log_handle,
-                        candidate_dir,
-                        f"stopping {binner} after failed iteration {iteration}: {exc}",
-                    )
-                    continue
-                if not fasta_files(bins_dir):
-                    mark_binner_stopped(records, active, binner, "no_bins")
-                    log_note(
-                        log_handle,
-                        candidate_dir,
-                        f"stopping {binner} after iteration {iteration}: no bin FASTA files found",
-                    )
+                bins_dir = run_candidate(args, binner, iteration, target_fasta, candidate_dir,
+                                         log_handle, attempts, assignments)
+                if bins_dir is None:
+                    reason = attempts[-1]["status"]
+                    mark_binner_stopped(records, active, binner, reason)
+                    log_note(log_handle, candidate_dir, f"stopping {binner} after iteration {iteration}: {reason}")
                     continue
                 metrics = run_pigeon(
                     args,
@@ -1159,8 +1201,10 @@ def main():
 
         consensus_bins = None
         if args.consensus_tool == "dastool":
-            consensus_bins = run_dastool(args, selection_out, log_handle)
-            materialize_final_bins([consensus_bins], final_bins)
+            selected = selected_dirs(selection_out / "selected_iterations.tsv")
+            consensus_bins = run_dastool(args, [(r["binner"], Path(r["selected_bins_dir"])) for r in selected], log_handle)
+            if consensus_bins:
+                materialize_final_bins([consensus_bins], final_bins)
         else:
             run_no_consensus(selection_out, final_bins)
 
@@ -1189,6 +1233,77 @@ def main():
     with open(args.outdir / "iterative_summary.json", "w") as handle:
         json.dump(summary, handle, indent=2)
     write_iterative_report(args, records, summary, binner_convergence)
+    return consensus_bins is not None
+
+
+def write_versions(process, mode):
+    # Conda package records include builds and avoid parsing tool-specific help banners.
+    tools = {"semibin": "SemiBin2", "metabat2": "metabat2", "vamb": "vamb", "das_tool": "DAS_Tool"}
+    versions = {"python": sys.version.split()[0]}
+    if mode == "pigeon":
+        versions["pigeon_iterate"] = "1.0.0"
+    for package, executable in tools.items():
+        metadata = Path(sys.prefix) / "conda-meta"
+        records = list(metadata.glob(f"{package}-[0-9]*.json"))
+        if len(records) == 1:
+            record = json.loads(records[0].read_text())
+            versions[package] = f"{record['version']} ({record['build']})"
+        else:
+            result = subprocess.run([executable, "--version"], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True)
+            versions[package] = next(iter(result.stdout.strip().splitlines()), "unknown")
+    with open("versions.yml", "w") as handle:
+        handle.write(f'{json.dumps(process)}:\n')
+        for tool, version in versions.items():
+            handle.write(f"    {tool}: {json.dumps(version)}\n")
+
+
+def main():
+    args = parse_args()
+    binners = [b.strip() for b in args.binners.split(",") if b.strip()]
+    if not binners or len(set(binners)) != len(binners) or set(binners) - RUNNERS.keys():
+        raise SystemExit(f"Expected distinct binners from {', '.join(RUNNERS)}")
+    if args.mode == "multi_binner" and tuple(binners) != DEFAULT_BINNER_ORDER:
+        raise SystemExit("multi_binner requires semibin2,metabat2,vamb")
+    ensure_dir(args.outdir)
+    attempts = []
+    iterative = args.mode == "pigeon"
+    consensus = args.consensus_tool if iterative else "dastool"
+    details = {
+        "sample": args.sample_id, "binning_mode": args.mode,
+        "enabled_binners": binners, "attempts": attempts,
+        "parameters": {k: getattr(args, k) for k in (
+            "threads", "sample_environment", "semibin2_seed", "metabat2_seed", "vamb_seed",
+            "vamb_minfasta", "semibin2_args", "metabat2_args", "vamb_args")},
+        "consensus_tool": consensus if consensus != "none" else None,
+        "consensus_args": dastool_options(args) if consensus == "dastool" else None,
+        "consensus_executed": None,
+        "pigeon_selection_enabled": iterative,
+        "residual_rebinning_enabled": iterative and args.residual_rebinning,
+    }
+    if iterative:
+        details["iteration_parameters"] = {k: v for k, v in vars(args).items()
+                                           if k.startswith(("selection_", "residual_", "pigeon_")) and k != "pigeon_script"}
+        details["iteration_parameters"].update(max_iterations=args.max_iterations, seed_step=args.seed_step)
+    try:
+        with (args.outdir / "candidate_contigs.tsv").open("w") as table:
+            assignments = csv.writer(table, delimiter="\t", lineterminator="\n")
+            assignments.writerow(["sample", "binning_mode", "binner", "pass", "bin_id", "contig_id", "contig_length"])
+            if args.mode == "multi_binner":
+                details["consensus_executed"] = run_single_pass(args, binners, attempts, assignments)
+            else:
+                details["consensus_executed"] = run_iterative(args, binners, attempts, assignments)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        details.update(status="failed", error=str(exc), post_hoc_pigeon_performed=False)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.cmd[0] == "DAS_Tool":
+            details["consensus_executed"] = True
+        raise
+    finally:
+        passes = max((a["pass"] for a in attempts), default=0)
+        details.update(binning_passes=passes, iterations_executed=passes if iterative else 0)
+        (args.outdir / "binning_details.json").write_text(json.dumps(details, indent=2))
+    if args.workflow_process:
+        write_versions(args.workflow_process, args.mode)
 
 
 if __name__ == "__main__":

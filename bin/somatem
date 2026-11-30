@@ -106,6 +106,7 @@ Common shortcuts:
   --taxonomic_profiler   Metagenomic classifier: sylph (default), lemur-magnet, kraken2, or singlem
   --sylph_taxonomic_group Sylph database: prokaryotic (default), viral, fungal, or all
   --sylph_db             Custom Sylph .syldb file (overrides --sylph_taxonomic_group)
+  --mag_binning_mode     MAG recovery: pigeon (default), multi_binner, or semibin2
   -params, --params_file Parameters file documenting other options used in the pipeline
   -resume                Resume the last run. Resuming named run with -resume run_name not yet supported
 
@@ -174,7 +175,7 @@ resolve_args() {
                 HAS_DATA_TYPE=1
                 RESOLVED_ARGS+=("--data_type" "$1")
                 ;;
-            -params|--params_file)
+            -params|--params_file|-params-file)
                 shift
                 HAS_PARAMS_FILE=1
                 pf="$1"

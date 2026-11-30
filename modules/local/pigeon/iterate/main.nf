@@ -10,8 +10,8 @@ process PIGEON_ITERATIVE_BINNING {
     tuple val(meta), path(gfa), path(assembly), path(bam)
 
     output:
-    tuple val(meta), path("iterative_binning/final_bins/*"), emit: final_bins
-    tuple val(meta), path("iterative_binning/consensus/*_DASTool_bins/*"), optional: true, emit: dastool_bins
+    tuple val(meta), path("iterative_binning/final_bins/*"), optional: true, emit: final_bins
+    tuple val(meta), path("iterative_binning/consensus/*_DASTool_bins/*.{fa,fna,fasta,fa.gz,fna.gz,fasta.gz}"), optional: true, emit: dastool_bins
     tuple val(meta), path("iterative_binning/candidate_manifest.tsv"), emit: candidate_manifest
     tuple val(meta), path("iterative_binning/selection/selected_iterations.tsv"), emit: selected_tsv
     tuple val(meta), path("iterative_binning/selection/selection_trajectory.tsv"), emit: trajectory_tsv
@@ -20,31 +20,26 @@ process PIGEON_ITERATIVE_BINNING {
     tuple val(meta), path("iterative_binning/iterative_report.html"), emit: iterative_report
     tuple val(meta), path("iterative_binning/command_log.tsv"), emit: command_log
     path "versions.yml", emit: versions
+    tuple val(meta), path("iterative_binning/candidate_contigs.tsv"), emit: assignments
+    tuple val(meta), path("iterative_binning/candidates/metabat2/iter_01/metabat2.depth.txt"), optional: true, emit: initial_depth
+    tuple val(meta), path("iterative_binning/consensus/*.{tsv,txt,eval,log}"), optional: true, emit: consensus_tables
+    tuple val(meta), path("versions.yml"), path("iterative_binning/binning_details.json"), emit: provenance
 
     when:
     task.ext.when == null || task.ext.when
 
     script:
     def args = task.ext.args ?: ''
+    def iterationArgs = task.ext.args2 ?: ''
     """
-    python ${projectDir}/bin/pigeon_iterate.py \\
+    pigeon_iterate.py \\
         --gfa ${gfa} \\
         --assembly ${assembly} \\
         --bam ${bam} \\
-        --outdir iterative_binning \\
+        --workflow-process "${task.process}" --outdir iterative_binning \\
         --sample-id "${meta.id}" \\
         --threads $task.cpus \\
-        $args
-
-    cat <<-END_VERSIONS > versions.yml
-    "${task.process}":
-        pigeon_iterate: "1.0.0"
-        python: \$(python --version 2>&1 | sed 's/Python //')
-        semibin: \$(SemiBin2 --version 2>&1 || true)
-        metabat2: \$(metabat2 --version 2>&1 | head -n 1 || true)
-        vamb: \$(vamb --version 2>&1 | head -n 1 || true)
-        das_tool: \$(DAS_Tool --version 2>&1 | head -n 1 || true)
-    END_VERSIONS
+        $iterationArgs $args
     """
 
     stub:
@@ -52,6 +47,8 @@ process PIGEON_ITERATIVE_BINNING {
     mkdir -p iterative_binning/final_bins
     mkdir -p iterative_binning/consensus/${meta.id}_DASTool_bins
     mkdir -p iterative_binning/selection
+    touch iterative_binning/candidate_contigs.tsv
+    echo '{"enabled_binners":["semibin2","metabat2","vamb"],"attempts":[],"consensus_tool":"dastool","consensus_executed":true}' > iterative_binning/binning_details.json
     touch iterative_binning/consensus/${meta.id}_DASTool_bins/stub.fa
     ln -s ../consensus/${meta.id}_DASTool_bins/stub.fa iterative_binning/final_bins/stub.fa
     cat <<-END_MANIFEST > iterative_binning/candidate_manifest.tsv

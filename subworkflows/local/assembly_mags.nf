@@ -19,8 +19,26 @@ include { SINGLEM_APPRAISE }        from '../../modules/local/singlem/appraise/m
 include { TAXBURST }                from '../../modules/local/taxburst/main'
 include { PIGEON }                  from '../../modules/local/pigeon/main'
 include { PIGEON_ITERATIVE_BINNING } from '../../modules/local/pigeon/iterate/main'
+include { MULTI_BINNER }             from '../../modules/local/mag_binning/multi_binner/main'
+include { MAG_BINNING_RECORD }       from '../../modules/local/mag_binning/record/main'
 include { AGB }                     from '../../modules/local/agb/main'
 include { SOMATEM_SUMMARY_REPORT as ASSEMBLY_MAGS_SUMMARY_REPORT } from '../../modules/local/somatem_summary_report/main.nf'
+
+
+def resolveMagBinningMode(mode, legacy) {
+    def modes = ['semibin2', 'multi_binner', 'pigeon']
+    if (mode != null && !(mode in modes)) {
+        error "Unsupported --mag_binning_mode '${mode}'. Choose one of ${modes.join(', ')}."
+    }
+    if (legacy == null) return mode ?: 'pigeon'
+    def value = legacy.toString().toLowerCase()
+    if (!(value in ['true', 'false'])) error "--mag_iterative_binning_enabled requires true or false."
+    def legacyMode = value == 'true' ? 'pigeon' : 'semibin2'
+    if (mode != null && mode != legacyMode) {
+        log.warn "--mag_binning_mode ${mode} takes precedence over --mag_iterative_binning_enabled ${legacy} (which selects ${legacyMode})."
+    }
+    return mode ?: legacyMode
+}
 
 
 workflow ASSEMBLY_MAGS {
@@ -32,9 +50,10 @@ workflow ASSEMBLY_MAGS {
     ch_bakta_db         // channel: path(db)
     ch_singlem_db // channel: path(metapackage)
 
+    binning_mode         // resolved strategy from SOMATEM
+
     main:
     ch_versions = channel.empty()
-
     // Check input channel (debug)
     // reads.view { meta, file -> "Input reads: ${meta.id} -> ${file}" } // debug
 
@@ -68,9 +87,13 @@ workflow ASSEMBLY_MAGS {
     MINIMAP2_INDEX.out.index.view { meta, _index -> "✓ Minimap2 index created for ${meta.id}" } // log  
 
     // Map reads back to assembly
+    mapping_inputs = reads.join(MINIMAP2_INDEX.out.index).multiMap { meta, fastq, index ->
+        reads: tuple(meta, fastq)
+        index: tuple(meta, index)
+    }
     MINIMAP2_ALIGN(
-        reads,
-        MINIMAP2_INDEX.out.index,
+        mapping_inputs.reads,
+        mapping_inputs.index,
         true,
         'bai',
         false,
@@ -79,34 +102,23 @@ workflow ASSEMBLY_MAGS {
     ch_versions = ch_versions.mix(MINIMAP2_ALIGN.out.versions)
 
     // Sort BAM files
-    SAMTOOLS_SORT(MINIMAP2_ALIGN.out.bam, FLYE.out.fasta, 'bai')
+    sort_inputs = MINIMAP2_ALIGN.out.bam.join(FLYE.out.fasta).multiMap { meta, bam, assembly ->
+        bam: tuple(meta, bam)
+        fasta: tuple(meta, assembly)
+    }
+    SAMTOOLS_SORT(sort_inputs.bam, sort_inputs.fasta, 'bai')
     ch_versions = ch_versions.mix(SAMTOOLS_SORT.out.versions)
 
     // Calculate coverage
-    ch_bam_for_coverage = SAMTOOLS_SORT.out.bam.map { meta, bam ->
-        [meta, bam, []]
+    ch_asm_bam = FLYE.out.fasta.join(SAMTOOLS_SORT.out.bam)
+    coverage_inputs = ch_asm_bam.multiMap { meta, assembly, bam ->
+        bam: tuple(meta, bam, [])
+        fasta: tuple(meta, assembly)
+        fqi: tuple(meta, [])
     }
-    
-    ch_fasta_for_coverage = FLYE.out.fasta
-    
-    ch_fqi_for_coverage = SAMTOOLS_SORT.out.bam.map { meta, _bam ->
-        [meta, file('OPTIONAL_FILE')]
-    }
-    
-    SAMTOOLS_COVERAGE(
-        ch_bam_for_coverage,
-        ch_fasta_for_coverage,
-        ch_fqi_for_coverage
-    )
+    SAMTOOLS_COVERAGE(coverage_inputs.bam, coverage_inputs.fasta, coverage_inputs.fqi)
     ch_versions = ch_versions.mix(SAMTOOLS_COVERAGE.out.versions)
     SAMTOOLS_COVERAGE.out.coverage.view { meta, _coverage -> "✓ Coverage calculated for ${meta.id}" } // log
-
-    // Binning with Pigeon-controlled iterative binning by default, or plain SemiBin2 when disabled.
-    use_iterative_binning = params.mag_iterative_binning_enabled instanceof Boolean
-        ? params.mag_iterative_binning_enabled
-        : params.mag_iterative_binning_enabled.toString().toBoolean()
-
-    ch_asm_bam = FLYE.out.fasta.join(SAMTOOLS_SORT.out.bam, by: [0]) // join by sample ID (meta.id)
 
     ch_bins_for_downstream = channel.empty()
     ch_bins_csv = channel.empty()
@@ -121,7 +133,7 @@ workflow ASSEMBLY_MAGS {
     ch_iterative_report = channel.empty()
     ch_iterative_command_log = channel.empty()
 
-    if (!use_iterative_binning) {
+    if (binning_mode == 'semibin2') {
         SEMIBIN_SINGLEEASYBIN(ch_asm_bam)
         ch_versions = ch_versions.mix(SEMIBIN_SINGLEEASYBIN.out.versions)
         SEMIBIN_SINGLEEASYBIN.out.csv.view { meta, _csv -> "✓ Binning completed for ${meta.id}" } // log
@@ -129,6 +141,12 @@ workflow ASSEMBLY_MAGS {
         ch_bins_csv = SEMIBIN_SINGLEEASYBIN.out.csv
         ch_bins_tsv = SEMIBIN_SINGLEEASYBIN.out.tsv
         ch_bins_model = SEMIBIN_SINGLEEASYBIN.out.model
+        ch_binning_provenance = SEMIBIN_SINGLEEASYBIN.out.provenance
+    } else if (binning_mode == 'multi_binner') {
+        MULTI_BINNER(ch_asm_bam)
+        ch_versions = ch_versions.mix(MULTI_BINNER.out.versions)
+        ch_bins_for_downstream = MULTI_BINNER.out.bins
+        ch_binning_provenance = MULTI_BINNER.out.provenance
     } else {
         ch_iterative_input = FLYE.out.gfa
             .join(ch_asm_bam, by: [0])
@@ -146,6 +164,7 @@ workflow ASSEMBLY_MAGS {
             : PIGEON_ITERATIVE_BINNING.out.final_bins
         ch_iterative_dastool_bins = PIGEON_ITERATIVE_BINNING.out.dastool_bins
         ch_iterative_selection_summary = PIGEON_ITERATIVE_BINNING.out.selection_summary
+        ch_binning_provenance = PIGEON_ITERATIVE_BINNING.out.provenance
         ch_iterative_manifest = PIGEON_ITERATIVE_BINNING.out.candidate_manifest
         ch_iterative_selected = PIGEON_ITERATIVE_BINNING.out.selected_tsv
         ch_iterative_trajectory = PIGEON_ITERATIVE_BINNING.out.trajectory_tsv
@@ -161,7 +180,7 @@ workflow ASSEMBLY_MAGS {
     CHECKM2_PREDICT.out.checkm2_tsv.view { meta, _tsv -> "✓ Quality assessment completed for ${meta.id}" } // log
     
     // Parse CheckM2 results to get completeness information
-    CHECKM2_PARSE(CHECKM2_PREDICT.out.checkm2_tsv, ch_bins_for_downstream)
+    CHECKM2_PARSE(CHECKM2_PREDICT.out.checkm2_tsv)
     ch_versions = ch_versions.mix(CHECKM2_PARSE.out.versions)
 
     // Run SingleM pipe on bins - FIXED: Add suffix to avoid filename collision
@@ -179,37 +198,18 @@ workflow ASSEMBLY_MAGS {
     PIGEON.out.report.view { meta, _report -> "✓ Pigeon post-hoc analysis completed for ${meta.id}" } // log
 
 
-    // SingleM appraise - simplified input preparation
-    ch_metagenome_otu = SINGLEM_PIPE.out.otu_table
-        .map { meta, otu -> 
-            def clean_meta = [id: meta.id]
-            return [clean_meta, otu]
+    // Keep an outcome for samples with no MAGs. Only an emitted post-hoc result marks evaluation complete.
+    record_inputs = ch_asm_bam.join(ch_binning_provenance)
+        .join(ch_bins_for_downstream, remainder: true)
+        .join(PIGEON.out.metrics, remainder: true)
+        .map { row ->
+            def (meta, assembly, bam, versions, details, bins, metrics) = row
+            tuple(meta, assembly, bam, versions, details, bins ?: [], metrics ?: [])
         }
-    
-    ch_bins_otu = SINGLEM_PIPE_BINS.out.otu_table
-        .map { meta, otu -> 
-            // Extract original sample ID by removing the "_bins" suffix
-            def original_id = meta.id.replaceAll(/_bins$/, '')
-            def clean_meta = [id: original_id]
-            return [clean_meta, otu]
-        }
+    MAG_BINNING_RECORD(record_inputs, binning_mode)
 
-    ch_appraise_input = ch_metagenome_otu
-        .cross(ch_bins_otu) { bin -> bin[0].id }
-        .map { metagenome_tuple, bins_tuple ->
-            def meta = metagenome_tuple[0]
-            def metOtu = metagenome_tuple[1]
-            def binOtu = bins_tuple[1]
-            
-            def new_meta = [id: "${meta.id}_appraisal"]
-            
-            // Handle potential ArrayList/Collection objects by extracting the actual file
-            def actualMetOtu = (metOtu instanceof Collection && metOtu.size() > 0) ? metOtu[0] : metOtu
-            def actualBinOtu = (binOtu instanceof Collection && binOtu.size() > 0) ? binOtu[0] : binOtu
-            
-            [new_meta, actualMetOtu, actualBinOtu, []]
-        }
-
+    ch_appraise_input = SINGLEM_PIPE.out.otu_table.join(SINGLEM_PIPE_BINS.out.otu_table)
+        .map { meta, reads_otu, bins_otu -> tuple([id: "${meta.id}_appraisal"], reads_otu, bins_otu, []) }
     SINGLEM_APPRAISE(ch_appraise_input, ch_singlem_db)
     ch_versions = ch_versions.mix(SINGLEM_APPRAISE.out.versions)
     SINGLEM_APPRAISE.out.summary.view { meta, _summary -> "✓ SingleM appraise analysis completed for ${meta.id}" } // log
@@ -269,7 +269,7 @@ workflow ASSEMBLY_MAGS {
             def bin_name = meta.bin_name
             
             // Look up completeness for this bin
-            def completeness = completeness_map[bin_name]
+            def completeness = completeness_map.getOrDefault(meta.id, completeness_map[bin_name])
             if (completeness != null) {
                 new_meta.completeness = completeness
             } else {
@@ -308,6 +308,7 @@ workflow ASSEMBLY_MAGS {
             SAMTOOLS_COVERAGE.out.coverage,
             ch_bins_csv,
             ch_bins_tsv,
+            MAG_BINNING_RECORD.out.manifest,
             ch_iterative_manifest,
             ch_iterative_selected,
             ch_iterative_trajectory,
@@ -359,6 +360,8 @@ workflow ASSEMBLY_MAGS {
     bam_sorted_index = SAMTOOLS_SORT.out.bai
     coverage        = SAMTOOLS_COVERAGE.out.coverage
     bins            = ch_bins_for_downstream
+    binning_manifest = MAG_BINNING_RECORD.out.manifest
+    final_contigs   = MAG_BINNING_RECORD.out.membership
     bins_csv        = ch_bins_csv
     bins_tsv        = ch_bins_tsv
     bins_model      = ch_bins_model

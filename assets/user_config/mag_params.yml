@@ -15,9 +15,11 @@ input: "assets/samplesheets/mag_samples.csv"
 # options: human_gut/dog_gut/ocean/soil/cat_gut/human_oral/mouse_gut/pig_gut/built_environment/wastewater/chicken_caecum/global
 sample_environment: "human_gut"
 
-# Optional iterative binning: run bounded full-assembly seed sweeps
-# (SemiBin2, MetaBAT2, VAMB -> Pigeon loss scoring -> optional DAS Tool).
-mag_iterative_binning_enabled: true
+# Choose semibin2 for standalone SemiBin2, multi_binner for one pass plus DAS Tool,
+# or pigeon for iterative selection (default). Uncomment to select a mode here.
+# mag_binning_mode: pigeon
+
+# The following controls apply only in pigeon mode.
 mag_binning_iterations: 5
 mag_iterative_seed_step: 1
 pigeon_selection_score_mode: "pigeon_loss"

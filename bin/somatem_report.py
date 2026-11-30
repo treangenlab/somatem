@@ -73,7 +73,7 @@ WORKFLOW_COPY = {
         "methods": [
             "Cleaned reads were profiled with SingleM and assembled with Flye in metagenome mode.",
             "Assembly graphs were visualized and reads were mapped back to contigs with minimap2 and samtools.",
-            "Genome bins were recovered with the configured SemiBin/Pigeon strategy and evaluated with CheckM2.",
+            "The binning strategy for each sample is recorded under MAG recovery. Final MAGs were evaluated with CheckM2 and Pigeon.",
             "Recovered bins were appraised taxonomically with SingleM and annotated with Bakta when they passed the completeness threshold.",
         ],
         "accent": "#b45309",
@@ -769,10 +769,69 @@ def plasmid_classification_section(files: list[Path], workflow: str) -> str:
     )
 
 
+def mag_recovery_section(files: list[Path]) -> str:
+    methods = {
+        "semibin2": "Single-pass SemiBin2",
+        "multi_binner": "Single-pass SemiBin2, MetaBAT2 and VAMB with DAS Tool consensus",
+        "pigeon": "Pigeon-controlled iterative recovery",
+    }
+    by_name = {p.name: p for p in files}
+    summaries = []
+    genomes = []
+    evaluations = []
+    appraisals = []
+    metric_names = ["pigeon_loss", "pam", "frac_unitigs_in_B", "frac_unitigs_only", "frac_unitigs_both"]
+    for path in files:
+        if path.name != "binning_run.json":
+            continue
+        run = json.loads(path.read_text())
+        sample = run["sample"]
+        counts = run["candidate_bins"]
+        summaries.append([sample, methods[run["binning_mode"]], run["status"],
+                          *[counts.get(b) for b in ("semibin2", "metabat2", "vamb")],
+                          run["consensus_mag_count"], run["final_mag_count"]])
+        quality = {}
+        report = by_name.get(f"{sample}_checkm2_report.tsv")
+        if report:
+            with report.open() as handle:
+                quality = {row["Name"]: row for row in csv.DictReader(handle, delimiter="\t")}
+        for bin_id, stats in sorted(run["mag_stats"].items()):
+            row = quality.get(bin_id, {})
+            genomes.append([sample, bin_id, stats["size_bp"], stats["contigs"], stats["n50_bp"],
+                            row.get("Completeness"), row.get("Contamination")])
+        metrics = by_name.get(f"{sample}_metrics.json")
+        if metrics and metrics.stat().st_size:
+            values = json.loads(metrics.read_text())
+            evaluations.append([sample, *[values.get(k) for k in metric_names]])
+        appraisal = by_name.get(f"{sample}_appraisal_appraise_summary.txt")
+        if appraisal and appraisal.stat().st_size:
+            appraisals.append(f"<h4>{esc(sample)}</h4><pre>{esc(read_text(appraisal))}</pre>")
+
+    if not summaries:
+        return ""
+    def display(rows):
+        return [["N/A" if cell is None else str(cell) for cell in row] for row in rows]
+
+    body = table_html(["Sample", "Strategy", "Status", "SemiBin2 candidates", "MetaBAT2 candidates",
+                       "VAMB candidates", "DAS Tool consensus", "Final MAGs"], display(sorted(summaries)))
+    body += "<p>Candidate counts sum the bins produced in successful passes. N/A indicates an unavailable or inapplicable count.</p>"
+    if genomes:
+        body += "<h3>Final MAGs</h3>" + table_html(
+            ["Sample", "MAG", "Size (bp)", "Contigs", "N50 (bp)", "Completeness (%)", "Contamination (%)"],
+            display(sorted(genomes)))
+    if evaluations:
+        body += "<h3>Post-hoc Pigeon evaluation</h3>" + table_html(["Sample", *metric_names], display(sorted(evaluations)))
+    if appraisals:
+        body += "<h3>SingleM community recovery</h3>" + "".join(appraisals)
+    return body
+
+
 def checkm2_rows(files: list[Path]) -> list[dict[str, str]]:
     rows_out = []
     for path in files:
         name = path.name.lower()
+        if name == "bins_with_completeness.csv":
+            continue  # Derived from the staged CheckM2 report.
         if "checkm2" not in name and "completeness" not in name:
             continue
         header, rows = read_table_rows(path)
@@ -1191,6 +1250,11 @@ def main() -> int:
     taxonomy_figures = taxonomy_figure_section(files, args.workflow)
     if taxonomy_figures:
         sections.append(section("Microbiome Composition Overview", taxonomy_figures))
+
+    if args.workflow == "assembly_mags":
+        recovery = mag_recovery_section(files)
+        if recovery:
+            sections.append(section("MAG recovery", recovery))
 
     mag_figures = mag_quality_section(files, args.workflow)
     if mag_figures:

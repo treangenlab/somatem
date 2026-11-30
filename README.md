@@ -50,7 +50,7 @@ echo "source /path/to/somatem_env.sh" >> ~/.bashrc
 | `somatem pre_processing` | NanoPlot QC, Chopper filtering, and optional host removal with Deacon or Hostile |
 | `somatem 16S` | Emu 16S profiling and Taxburst visualization |
 | `somatem taxonomic_profiling` | Metagenomic profiling with Sylph (default), Lemur + MAGnet, Kraken2, or SingleM |
-| `somatem assembly_mags` | Flye assembly, AGB graph reports, read mapping, Pigeon/SemiBin2 binning, CheckM2 assessment, SingleM appraisal, and Bakta annotation |
+| `somatem assembly_mags` | Flye assembly, AGB graph reports, read mapping, single-pass or iterative MAG recovery, CheckM2 assessment, SingleM appraisal, and Bakta annotation |
 | `somatem isolate_analysis` | Autocycler consensus from Flye, Myloasm, metaMDBG, Canu, and Hifiasm, optional Polypolish/Pypolca hybrid polishing, Kraken2, CheckM2, MOB-suite, Bakta, and BTyper3 |
 | `somatem seqscreen` | Modular SeqScreen pathogen and functional screening with TSV and portable HTML reports |
 | `somatem genome_dynamics` | Rhea structural-variation and horizontal-gene-transfer analysis with Bandage output |
@@ -77,6 +77,18 @@ Each completed selection writes `isolate_analysis/<sample>/autocycler/<sample>.a
 Sample task failures are isolated to that sample and stage. Resource-related exits receive one retry, then the failed task is skipped; other sample task failures are skipped immediately. Check the summary and `pipeline_info/execution_trace_*.txt` for missing outputs and failed tasks, since a completed batch can contain failed samples. MOB-suite database readiness is checked once per run before parallel sample jobs start, reusing an initialized database. Shared database setup failures, invalid workflow settings, and aggregate report failures still fail the run.
 
 When running isolate analysis or SeqScreen inside a Slurm batch job with the local executor, set the CPUs and memory once in the batch script. Somatem reads the allocation at startup, reserves 4 GiB by default, and uses the remaining budget to schedule concurrent task requests. Outside Slurm it detects the resources visible to Java. Use `--threads` or `--max_memory_gb` for a smaller budget. Actual tool memory use can exceed a request. Retain the Nextflow work directory and use `-resume` when rerunning a batch to reuse successful tasks.
+
+## MAG binning modes
+
+`somatem assembly_mags --mag_binning_mode` selects the recovery strategy after Flye assembly and read mapping.
+
+| Mode | Final MAGs |
+| --- | --- |
+| `semibin2` | Bins from one conventional SemiBin2 long-read run |
+| `multi_binner` | DAS Tool consensus from one run each of SemiBin2, MetaBAT2 and VAMB |
+| `pigeon` (default) | Best Pigeon-scored iteration for each binner, followed by DAS Tool with the default settings |
+
+All three routes send final MAGs to CheckM2, SingleM, post-hoc Pigeon evaluation and completeness-gated Bakta annotation. The legacy `--mag_iterative_binning_enabled false` selects `semibin2`. An explicit mode takes precedence over the legacy switch and conflicting settings produce a warning. The manuscript guide includes matched HPC commands, output paths and measurement definitions. [MAG binning benchmark](docs/mag-binning-benchmark.md)
 
 ## Storage and databases
 

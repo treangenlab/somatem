@@ -16,6 +16,12 @@ micromamba activate nf_base_env
 See [docs/dev_notes.md](dev_notes.md) for editor setup, cloning notes, and testing-specific guidance.
 
 
+## MAG binning development
+
+Resolve the mode in `subworkflows/local/assembly_mags.nf`. Both consensus processes share the candidate arguments in `conf/modules.config`, the environment at `modules/local/pigeon/iterate/environment.yml` and the tool runners in `bin/pigeon_iterate.py`. Changes to coverage preparation, normalization or DAS Tool options belong in those shared functions. The dedicated `run_single_pass` entry takes candidates straight to DAS Tool. Final provenance joins the emitted post-hoc metrics by sample.
+
+Run `python3 tests/check_mag_binning.py` to exercise the controller and HTML renderer, and `python3 tests/check_mag_workflow.py` with Nextflow 26.04.6 or newer and Java available to exercise the DSL2 branches. Both use synthetic data and require no reference databases. Add `--entrypoints` to the workflow test when the pinned nf-schema plugin is installed to include offline previews of the launcher and direct Nextflow entry point. [MAG binning benchmark](mag-binning-benchmark.md)
+
 ## VSCode-setup
 - Install the nextflow extension for VSCode.
   - Since we are using micromamba, set the Nextflow `java.home` path in the plugin settings (`@ext:nextflow.nextflow`) to the absolute path for your `nf_base_env` JDK, for example `/home/Users/pbk1/micromamba/envs/nf_base_env/lib/jvm`.

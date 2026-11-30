@@ -10,7 +10,6 @@ process CHECKM2_PARSE {
 
     input:
     tuple val(meta), path(checkm2_tsv)
-    tuple val(meta2), path(bins)
 
     output:
     tuple val(meta), path("bins_with_completeness.csv"), emit: completeness_map

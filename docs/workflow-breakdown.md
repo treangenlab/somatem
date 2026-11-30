@@ -223,8 +223,9 @@ The default route uses Flye, iterative binning with three binners, Pigeon candid
 | A7 | `SAMTOOLS_SORT` — [samtools cat + sort](../modules/nf-core/samtools/sort/main.nf) | Aligned BAM + reference → another sorted BAM and BAI, with `_sorted` prefix. |
 | A8 | `SAMTOOLS_COVERAGE` — [samtools coverage](../modules/nf-core/samtools/coverage/main.nf) | Sorted BAM + assembly → coverage text, with `-m`. This is a reporting side branch; its output is not the input to the binners. |
 | A9a | `PIGEON_ITERATIVE_BINNING` — [Python orchestration](../modules/local/pigeon/iterate/main.nf) | **Default:** joined GFA + assembly + sorted BAM → bounded SemiBin2/MetaBAT2/VAMB candidate loop, Pigeon scoring, selection and optional DAS Tool consensus. Detailed steps below. |
-| A9b | `SEMIBIN_SINGLEEASYBIN` — [SemiBin2](../modules/nf-core/semibin/singleeasybin/main.nf) | **When iterative binning is disabled:** assembly + BAM → one `single_easy_bin` run → compressed bin FASTAs, CSV/TSV tables and optional model. Configured for long reads and `human_gut` pretrained model; an empty environment selects self-supervised training. |
-| A10 | Nextflow channel selection | Iterative + `dastool` → direct DAS Tool bins; iterative + `none` → materialized selected bins; noniterative → SemiBin2 bins. This common bin channel feeds all remaining analyses. |
+| A9b | `SEMIBIN_SINGLEEASYBIN` — [SemiBin2](../modules/nf-core/semibin/singleeasybin/main.nf) | **Mode `semibin2`:** assembly + BAM → one `single_easy_bin` run → compressed bin FASTAs, CSV/TSV tables and optional model. Configured for long reads and `human_gut` pretrained model; an empty environment selects self-supervised training. |
+| A9c | `MULTI_BINNER` | **Mode `multi_binner`** runs the first-pass SemiBin2, MetaBAT2 and VAMB commands once on the joined assembly and sorted BAM. Valid candidate sets feed the shared DAS Tool invocation directly. |
+| A10 | Nextflow channel selection | All three branches emit one metadata/FASTA tuple per sample with MAGs. With DAS Tool enabled the FASTAs come directly from consensus. Iterative mode with consensus disabled uses the selected binner outputs. |
 | A11 | `CHECKM2_PREDICT` — [CheckM2](../modules/nf-core/checkm2/predict/main.nf) | Bins + database → completeness/contamination quality report TSV and CheckM2 output directory. |
 | A12 | `CHECKM2_PARSE` — [Python/pandas parser](../bin/parse_checkm2.py) | CheckM2 report → bin-name/completeness CSV. |
 | A13 | `SINGLEM_PIPE_BINS` — [SingleM `pipe`](../modules/local/singlem/pipe/main.nf) | All selected bins + metapackage → genome OTU CSV; minimum ORF length 300. This branch does not wait for CheckM2 or filter bins by completeness. |
@@ -251,10 +252,12 @@ flowchart TD
     A6 --> A7["A7 samtools cat/sort: sorted BAM + BAI"]
     A7 --> A8["A8 samtools coverage: coverage report"]
     A3 --> A8
-    A7 --> A9{"Nextflow: iterative binning enabled?"}
+    A7 --> A9{"Nextflow: MAG binning mode"}
     A3 --> A9
-    A9 -->|"yes: default"| A9a["A9a pigeon_iterate.py: three binners + Pigeon + optional DAS Tool"]
-    A9 -->|no| A9b["A9b SemiBin2 single_easy_bin"]
+    A9 -->|"pigeon (default)"| A9a["A9a pigeon_iterate.py: three binners + Pigeon + optional DAS Tool"]
+    A9 -->|multi_binner| A9c["A9c three single-pass binners + DAS Tool"]
+    A9c --> A10
+    A9 -->|semibin2| A9b["A9b SemiBin2 single_easy_bin"]
     A9a --> A10["A10 Nextflow: choose downstream bins"]
     A9b --> A10
     A10 --> A11["A11 CheckM2 predict: quality report"]
@@ -298,7 +301,7 @@ Source: [pigeon_iterate.py](../bin/pigeon_iterate.py). All these operations run 
 | I5 | Python exact canonical k-mer comparison | Optional residual rebinning, disabled by default: write poorly explained contigs as the next target, using configured length and unexplained-fraction filters. VAMB is stopped before a residual target is used because it would no longer match the original BAM reference set. |
 | I6 | Python | Default optimization score is `1 - pigeon_loss`. Update per-binner gain/plateau state; stop after two insufficient gains by default, residual exhaustion, maximum iterations, or a supplied `stop_candidate` decision. The current pigeon.py does not emit that decision, so that last branch is a dormant extension point. Default runs change seeds on the complete assembly because residual rebinning is off. |
 | I7 | Python | Write candidate manifest; choose highest-scoring iteration independently for each binner, breaking ties by bin-explained fraction then earlier iteration; materialize selected-bin links and write selection/trajectory TSVs and selection JSON. This selection uses graph/sketch metrics, before CheckM2. |
-| I8a | Python → DAS Tool with DIAMOND search engine | Default consensus path: decompress/normalize selected bins, create contig-to-bin tables, decompress assembly if necessary, invoke DAS Tool to write consensus bins, then materialize `final_bins` links. No selected candidates is an error. |
+| I8a | Python → DAS Tool with DIAMOND search engine | Default consensus path: decompress/normalize selected bins, create contig-to-bin tables, decompress assembly if necessary, invoke DAS Tool to write consensus bins, then materialize `final_bins` links. An empty set of assignments skips consensus. |
 | I8b | Python | If consensus is `none`, combine the selected binner outputs in `final_bins` with binner-derived filename prefixes. This is a combined collection, not deduplicated consensus. |
 | I9 | Python + optional Plotly | Write iterative summary JSON and HTML report, convergence information and command log. Nextflow emits both final bins and optional direct DAS Tool bins; the workflow chooses the latter under default consensus. |
 
@@ -358,15 +361,9 @@ flowchart TD
     P10 --> P12["Python / Plotly: report HTML"]
 ```
 
-Published result families include `binning/iterative/` or `binning/semibin2/`, `mapping/`, `quality/`, `annotation/`, `pigeon/`, `taxonomic_profiling/`, `assembly_mags/` and `summary_reports/` under the configured output directory. Exact paths are defined by each module, and workflow-emitted artifacts are not always copied by its publication patterns.
+Each sample has a run manifest and final contig membership table under `binning/benchmark/<sample>/`. Flye publishes its compressed FASTA and GFA under `assembly/<sample>/`. Separate result directories hold the binning outputs, mapping, CheckM2, SingleM, Bakta and post-hoc Pigeon results. The benchmark guide lists the paths and parameter scope. [MAG binning benchmark](mag-binning-benchmark.md)
 
-Source-visible limitations to preserve when reading this diagram:
-
-- [Flye](../modules/nf-core/flye/main.nf) emits `.fasta.gz` and `.gfa.gz`, while its publication patterns match `.fasta` and `.gfa`. Their downstream channel use is clear; copying the compressed artifacts to the published assembly directory is not established by those patterns.
-- [Bakta's preflight](../modules/local/bakta/bakta/main.nf) searches for FASTA headers directly with `grep`, without gzip decompression. Plain SemiBin2 emits compressed bins, so that alternative route has an apparent input-compatibility issue. Missing Bakta artifacts may also be empty placeholders, so file existence alone does not demonstrate successful annotation or plotting.
-- [Pigeon configuration](../conf/modules.config) passes `--skip_db` when `pigeon_skip_db` is enabled, whereas [pigeon.py](../bin/pigeon.py) accepts `--skip-db`. The default false value avoids that option mismatch.
-- Iterative SemiBin2 does not receive the `--sequencing-type long_reads` argument configured for the standalone SemiBin2 process. These are different invocations despite using the same binner.
-- Several alignment/quality module calls consume separate queue channels without explicitly joining sample identities. The assembly-to-binning and graph-artifact joins are explicit; correct per-sample pairing at every other call was not runtime-validated.
+The standalone SemiBin2 module uses `--sequencing-type long_reads`. Both consensus modes use the existing iterative controller's SemiBin2 invocation and the same Conda environment.
 
 ## Isolate analysis
 

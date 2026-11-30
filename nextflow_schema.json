@@ -482,9 +482,93 @@
             "type": "string",
             "default": "human_gut"
         },
+        "mag_binning_mode": {
+            "type": "string",
+            "enum": ["semibin2", "multi_binner", "pigeon"],
+            "description": "MAG recovery strategy. Defaults to pigeon unless the legacy iterative switch is supplied."
+        },
+        "mag_iterative_binning_enabled": {
+            "type": "boolean",
+            "description": "Legacy switch. True selects pigeon and false selects semibin2. An explicit mag_binning_mode takes precedence."
+        },
         "semibin2_random_seed": {
             "type": "integer",
             "default": 42
+        },
+        "metabat2_seed": {
+            "type": "integer",
+            "default": 42,
+            "description": "Starting MetaBAT2 seed in both consensus modes."
+        },
+        "vamb_seed": {
+            "type": "integer",
+            "default": 42,
+            "description": "Starting VAMB seed in both consensus modes."
+        },
+        "vamb_minfasta": {
+            "type": "integer",
+            "default": 200000,
+            "description": "Minimum bin size in bases for VAMB FASTA output in both consensus modes."
+        },
+        "dastool_search_engine": {
+            "type": "string",
+            "default": "diamond",
+            "description": "DAS Tool search engine in both consensus modes."
+        },
+        "mag_binning_iterations": {
+            "type": "integer",
+            "default": 5,
+            "description": "Maximum passes per binner in pigeon mode. The controller caps this at five."
+        },
+        "mag_iterative_seed_step": {
+            "type": "integer",
+            "default": 1,
+            "description": "Seed increment between pigeon passes."
+        },
+        "mag_iterative_consensus_tool": {
+            "type": "string",
+            "default": "dastool",
+            "description": "Final combination in pigeon mode. Use dastool for the matched comparison, or none to keep selected bin sets."
+        },
+        "pigeon_selection_score_mode": {
+            "type": "string",
+            "default": "pigeon_loss",
+            "description": "Metric used to rank candidate iterations in pigeon mode."
+        },
+        "pigeon_selection_min_delta_score": {
+            "type": "number",
+            "default": 0.005,
+            "description": "Minimum score gain for the pigeon plateau rule."
+        },
+        "pigeon_selection_patience": {
+            "type": "integer",
+            "default": 2,
+            "description": "Number of insufficient gains before stopping a binner in pigeon mode."
+        },
+        "pigeon_residual_rebinning": {
+            "type": "boolean",
+            "default": false,
+            "description": "Enable residual contig selection for subsequent pigeon passes."
+        },
+        "pigeon_residual_ksize": {
+            "type": "integer",
+            "default": 21,
+            "description": "Canonical k-mer size for residual contig selection in pigeon mode."
+        },
+        "pigeon_residual_min_unexplained_fraction": {
+            "type": "number",
+            "default": 0.5,
+            "description": "Minimum unexplained k-mer fraction for residual contigs in pigeon mode."
+        },
+        "pigeon_residual_min_contig_len": {
+            "type": "integer",
+            "default": 1500,
+            "description": "Minimum residual contig length in bases in pigeon mode."
+        },
+        "pigeon_residual_min_contigs": {
+            "type": "integer",
+            "default": 10,
+            "description": "Stop rebinning residuals below this contig count in pigeon mode."
         },
         "pigeon_ksize": {
             "type": "integer",

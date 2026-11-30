@@ -73,6 +73,16 @@ output:
           type: file
           description: File containing software versions
           pattern: "versions.yml"
+  - provenance:
+      - meta:
+          type: map
+          description: Sample metadata
+      - versions.yml:
+          type: file
+          description: Sample-specific software versions
+      - binning_details.json:
+          type: file
+          description: Standalone SemiBin2 arguments and CPU allocation for the MAG benchmark
 authors:
   - "@BigDataBiology"
 maintainers:

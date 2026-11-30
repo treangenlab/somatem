@@ -58,8 +58,12 @@ process BAKTA_BAKTA {
     fi
     
     # Check if FASTA has sequences
-    seq_count=\$(grep -c '^>' ${fasta} || echo 0)
-    if [ "\$seq_count" -eq 0 ]; then
+    genome="${fasta}"
+    if [[ "\$genome" == *.gz ]]; then
+        gzip -dc "\$genome" > bakta_input.fa
+        genome=bakta_input.fa
+    fi
+    if ! grep -q '^>' "\$genome"; then
         echo "ERROR: No sequences found in FASTA file"
         exit 1
     fi
@@ -74,7 +78,7 @@ process BAKTA_BAKTA {
         --prefix ${prefix} \\
         --threads ${task.cpus} \\
         ${args} \\
-        ${fasta}
+        "\$genome"
     
     bakta_exit_code=\$?
     
