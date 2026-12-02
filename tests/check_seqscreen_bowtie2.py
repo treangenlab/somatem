@@ -65,17 +65,18 @@ workflow {{
 }}
 """)
         env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
-        env.update(PATH=f"{tmp}:{env['PATH']}", NXF_OFFLINE="true", BAD_INDEX="0")
+        env.update(PATH=f"{tmp}:{env['PATH']}", NXF_OFFLINE="true", BAD_INDEX="0",
+                   SOMATEM_SYSROOT=str(tmp / "no-cgroup"))  # ignore the host's own cgroup
         cmd = ["nextflow", "-C", "check.config", "run", "main.nf", "-ansi-log", "false"]
         subprocess.run(cmd, cwd=tmp, env=env, check=True)
         trace = (tmp / "trace.txt").read_text().splitlines()
         for sample in ("a", "b"):
-            assert f"SEQSCREEN_CENTRIFUGE ({sample})\t1\t137\t124 GB\t16" in trace
+            assert f"SEQSCREEN_CENTRIFUGE ({sample})\t1\t137\t124 GB\t32" in trace
             assert f"SEQSCREEN_CENTRIFUGE ({sample})\t2\t0\t124 GB\t1" in trace
         for alias, status in (("BSAT", 134), ("VFDB", 137)):
             for sample in ("a", "b"):
                 task = f"SEQSCREEN_BOWTIE2_{alias} ({sample}:{alias.lower()})"
-                assert f"{task}\t1\t{status}\t124 GB\t16" in trace
+                assert f"{task}\t1\t{status}\t124 GB\t32" in trace
                 assert f"{task}\t2\t0\t124 GB\t1" in trace
 
         failed = subprocess.run(cmd, cwd=tmp, env=env | {"BAD_INDEX": "1"},
