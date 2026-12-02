@@ -46,6 +46,8 @@ process BAKTA_BAKTA {
     // Use the original filename without extension as prefix
     def fasta_name = fasta.name
     def prefix = fasta_name.replaceAll(/\.(fa|fasta|fna)(\.gz)?$/, '')
+    // Metagenome gene calling suits MAGs; an isolate is a single genome.
+    def meta_mode = params.analysis_type == "isolate-analysis" ? '' : '--meta'
     
     """
     mkdir -p .matplotlib
@@ -72,7 +74,7 @@ process BAKTA_BAKTA {
     bakta \\
         --db ${db} \\
         --verbose \\
-        --meta \\
+        ${meta_mode} \\
         --output . \\
         --force \\
         --prefix ${prefix} \\

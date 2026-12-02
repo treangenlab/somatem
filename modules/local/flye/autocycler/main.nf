@@ -20,9 +20,12 @@ process FLYE_AUTOCYCLER {
     task.ext.when == null || task.ext.when
 
     script:
-    def mode = params.autocycler_flye_mode ?: (!params.autocycler_read_type ? params.flye_mode : null) ?: [
-        ont_r10: 'nano-hq', ont_r9: 'nano-raw', pacbio_hifi: 'pacbio-hifi', pacbio_clr: 'pacbio-raw'
+    // Keep --flye_mode when it agrees with the resolved read type; otherwise use that type's preset.
+    def modes = [
+        ont_r10: ['nano-hq'], ont_r9: ['nano-raw', 'nano-corr'], pacbio_hifi: ['pacbio-hifi'], pacbio_clr: ['pacbio-raw', 'pacbio-corr']
     ][read_type]
+    def general_mode = (params.flye_mode ?: '').toString().replaceFirst(/^--/, '')
+    def mode = params.autocycler_flye_mode ?: (general_mode in modes ? general_mode : modes[0])
     def flye_mode = mode.startsWith('--') ? mode : "--${mode}"
     def args = params.autocycler_flye_args ?: ''
     def prefix = "${meta.id}.flye.${meta.subsample_id}"

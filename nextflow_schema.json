@@ -447,7 +447,7 @@
         "autocycler_read_type": {
             "type": "string",
             "enum": ["ont_r10", "ont_r9", "pacbio_hifi", "pacbio_clr"],
-            "description": "Long-read type for isolate assembly. When unset, inferred from autocycler_flye_mode or flye_mode (default: ont_r10). Myloasm, metaMDBG and Hifiasm require ont_r10 or pacbio_hifi."
+            "description": "Long-read type for isolate assembly. When unset, inferred from autocycler_flye_mode or flye_mode (default: ont_r10), or pacbio_hifi when sequencing_technology is pacbio and neither names a PacBio mode. Myloasm, metaMDBG and Hifiasm require ont_r10 or pacbio_hifi."
         },
         "autocycler_flye_mode": {
             "type": "string",

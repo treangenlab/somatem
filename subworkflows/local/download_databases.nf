@@ -122,8 +122,12 @@ workflow DOWNLOAD_DBS {
 
         // download Kraken2 standard-8 database for isolate read classification
         if (analysis_type == "isolate-analysis") {
-            KRAKEN2_STANDARD8_DOWNLOAD_DB()
-            ch_kraken2_db = KRAKEN2_STANDARD8_DOWNLOAD_DB.out.db
+            if (params.kraken2_db) {
+                ch_kraken2_db = channel.value(file(params.kraken2_db, checkIfExists: true))
+            } else {
+                KRAKEN2_STANDARD8_DOWNLOAD_DB()
+                ch_kraken2_db = KRAKEN2_STANDARD8_DOWNLOAD_DB.out.db
+            }
         }
     
         // download bakta db
