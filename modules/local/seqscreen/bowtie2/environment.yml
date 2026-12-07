@@ -3,4 +3,4 @@ channels:
   - conda-forge
   - bioconda
 dependencies:
-  - "bioconda::seqscreen>=4.5"
+  - "bioconda::bowtie2>=2.5.5" # the seqscreen package resolves to an older Bowtie2

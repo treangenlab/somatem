@@ -168,6 +168,9 @@ def split_fasta_file(input_file_path, output_file_path, fragment_length, overlap
     fasta_new = {}
 
     for seq_name, seq in fasta_dict.items():
+        # Aligners keep only the first word of a header as the read ID, so the fragment suffix
+        # must go on that word or every fragment of a described contig shares one ID.
+        seq_name = seq_name.split()[0]
         seq_len = len(seq)
         num_fragments = seq_len // overlap_window_length
         # if seq_len % overlap_window_length > 0:

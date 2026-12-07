@@ -20,6 +20,7 @@ process SEQSCREEN_BOWTIE2 {
     def db_path = target == 'vfdb' ? "${db}/bowtie2/vfdb/vfdb" : "${db}/bowtie2/bsat_ccl/blacklist.seqs.nt"
     def out = target == 'vfdb' ? "blacklist_vfdb.sam" : "blacklist_bsat.sam"
     """
+    ulimit -c 0  # an aborted bowtie2-align otherwise leaves a core the size of its memory in the work dir
     bowtie2 \\
         --threads ${task.cpus} \\
         --sensitive \\

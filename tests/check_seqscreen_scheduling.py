@@ -68,12 +68,15 @@ workflow {{
         assert len(light) == 2 and all(task["memory"] == "36 GB" and task["cpus"] == "1" for task in light)
         assert len(tasks) == 14  # Six searches per sample plus two retries.
         assert all(task["memory"] == "124 GB" for task in tasks)
-        assert all(task["cpus"] == "32" for task in tasks if task["attempt"] == "1")
+        first = [task for task in tasks if task["attempt"] == "1"]
+        rapsearch = [task for task in first if "RAPSEARCH2" in task["name"]]
+        assert len(rapsearch) == 4 and all(task["cpus"] == "6" for task in rapsearch)
+        assert all(task["cpus"] == "32" for task in first if task not in rapsearch)
         assert sum(task["exit"] == "137" for task in tasks) == 2
         assert sum(task["attempt"] == "2" and task["exit"] == "0" for task in tasks) == 2
         assert all(task["cpus"] == "1" for task in tasks if task["attempt"] == "2")
         assert sum(task["exit"] == "0" for task in tasks) == 12
-        print("PASS SeqScreen runs one search at a time on every CPU across tools, samples and retries")
+        print("PASS SeqScreen runs one search at a time across tools, samples and retries, RAPSearch2 on six CPUs")
 
 
 if __name__ == "__main__":
