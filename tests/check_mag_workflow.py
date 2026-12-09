@@ -197,6 +197,8 @@ trace.fields = 'name,status,workdir'
                     if t["name"].endswith(f"PIGEON ({sample})"):
                         inputs = list((Path(t["workdir"]) / "bins").iterdir())
                         assert inputs
+                        # PAM reads contig depth and graph paths from this sample's Flye table.
+                        assert (Path(t["workdir"]) / f"{sample}.assembly_info.txt").exists()
                         if mode == "multi_binner":
                             assert all(p.read_text().startswith(f">{sample}_contig") for p in inputs)
         output = tmp / "with-mocks"
@@ -229,6 +231,10 @@ trace.fields = 'name,status,workdir'
                     initial = base / "candidates/metabat2/iter_01/metabat2.depth.txt"
                     single = tmp / f"with-mocks/binning/multi_binner/{sample}/candidates/metabat2/metabat2.depth.txt"
                     assert initial.read_bytes() == single.read_bytes()
+                    scoring = [line for line in (base / "command_log.tsv").read_text().splitlines()
+                               if "pigeon_mock.py" in line]
+                    assert scoring and all(f"--contig-paths" in line and f"/{sample}.assembly_info.txt" in line
+                                           for line in scoring), scoring
                 assert run["binning_mode"] == mode and run["final_mag_count"] == 1
                 assert run["pigeon_selection_enabled"] == (mode == "pigeon")
                 assert run["post_hoc_pigeon_performed"] and bin_id in run["mag_stats"]

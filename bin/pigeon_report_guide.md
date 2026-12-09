@@ -27,8 +27,8 @@
 
 ## Key Metrics Table
 
-- **What it shows:** Summary statistics including unitig/assembly/bin set sizes, overlap fractions, AUC (area under cumulative curve), PAM score, Pigeon loss, and loss score.
-- **What to look for:** High "frac_unitigs_in_A" and "frac_unitigs_in_B" indicate good recovery; PAM score near 1.0 means excellent overall quality and balance. Low Pigeon loss means the adaptive objective found fewer graph-recovery defects.
+- **What it shows:** Summary statistics including unitig/assembly/bin set sizes, overlap fractions, AUC (area under cumulative curve), PAM score with its recovery, coherence and closure axes, Pigeon loss, and loss score.
+- **What to look for:** High "frac_unitigs_in_A" and "frac_unitigs_in_B" indicate good recovery; PAM near 1.0 means most of the assembly is binned into coherent, graph-closed bins, and the lowest axis shows what is holding it back. Low Pigeon loss means the adaptive objective found fewer graph-recovery defects.
 
 ## Pigeon Loss Profile
 
@@ -54,8 +54,8 @@
 
 ## Overall Interpretation
 
-**PAM (Pigeon Appraisal Metric):** A composite score (0-1) combining explained fraction (60%), AUC (30%), and balance between A-only vs B-only (10%). Higher PAM indicates better assembly-binning concordance.
+**PAM (Pigeon Appraisal Metric):** The harmonic mean of three axes, each 0-1, so a binning has to do all of them at once. *Recovery* is the share of assembled bases placed in a bin. *Coherence* is a purity proxy: for each bin, the weaker of depth coherence (share of bin bases whose depth fits one genome, allowing an 18% within-genome spread plus sampling noise) and composition coherence (how much tighter the bin's tetranucleotide profile is than the whole assembly's). *Closure* is the share of each binned contig's graph links that stay inside its bin. A single bin holding everything scores near zero on coherence, and one contig per bin scores zero on closure wherever the graph has links. PAM uses no marker genes or references, so read it next to CheckM2.
 
 **Pigeon Loss:** A bounded adaptive loss (0-1) over graph-recovery defects. Lower is better. The companion loss score is 1 - loss, so higher is better for iterative optimization.
 
-**Ideal Results:** High overlap in both assembly and bins, minimal unexplained fraction, steep cumulative curve, PAM > 0.8, and low Pigeon loss.
+**Ideal Results:** High overlap in both assembly and bins, minimal unexplained fraction, steep cumulative curve, high PAM with no axis lagging, and low Pigeon loss.

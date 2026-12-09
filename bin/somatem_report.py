@@ -780,7 +780,8 @@ def mag_recovery_section(files: list[Path]) -> str:
     genomes = []
     evaluations = []
     appraisals = []
-    metric_names = ["pigeon_loss", "pam", "frac_unitigs_in_B", "frac_unitigs_only", "frac_unitigs_both"]
+    metric_names = ["pigeon_loss", "pam", "pam_recovery", "pam_coherence", "pam_closure",
+                    "frac_unitigs_in_B", "frac_unitigs_only", "frac_unitigs_both"]
     for path in files:
         if path.name != "binning_run.json":
             continue

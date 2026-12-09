@@ -22,8 +22,13 @@ sample_environment: "human_gut"
 # The following controls apply only in pigeon mode.
 mag_binning_iterations: 5
 mag_iterative_seed_step: 1
+# Score used to pick each binner's iteration. pigeon_loss measures recovery only;
+# pam also scores bin purity (depth and composition) and graph closure.
 pigeon_selection_score_mode: "pigeon_loss"
+# Re-bin what each pass left unbinned; a candidate is the union of a binner's passes.
 pigeon_residual_rebinning: false
+# Add unbinned contigs the graph attaches to one selected bin at a matching depth.
+pigeon_graph_recruit: false
 
 # standard options ------------------------------
 

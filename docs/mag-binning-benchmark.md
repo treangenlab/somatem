@@ -60,7 +60,7 @@ Use the appropriate sample environment for the experiment. An empty string selec
 
 The standalone baseline retains its own environment, resource label and long-read SemiBin2 flags. Document those differences when interpreting the first contrast. Apply any site-specific changes to binner arguments, tool environments or resource overrides to **both** consensus processes and inspect their command logs.
 
-Only `pigeon` consumes `mag_binning_iterations`, `mag_iterative_seed_step`, `mag_iterative_consensus_tool`, `pigeon_selection_*` and `pigeon_residual_*`. The existing controller caps the number of iterations at five. Keep consensus set to `dastool` for the matched comparison. The single-pass consensus mode always uses DAS Tool and the base seeds. The post-hoc sketch settings apply to every mode with final MAGs.
+Only `pigeon` consumes `mag_binning_iterations`, `mag_iterative_seed_step`, `mag_iterative_consensus_tool`, `pigeon_selection_*`, `pigeon_residual_*` and `pigeon_graph_recruit`. The existing controller caps the number of iterations at five. Keep consensus set to `dastool` for the matched comparison. The single-pass consensus mode always uses DAS Tool and the base seeds. The post-hoc sketch settings apply to every mode with final MAGs.
 
 ## Outputs and verification
 
@@ -109,7 +109,8 @@ DAS Tool receives all candidate sets with valid assignments from successful binn
 | How did quality and size change? | Summarize completeness, contamination, and completeness minus five times contamination for each MAG. Compare distributions of N50, genome size and contig count, plus matched-MAG changes. Report the number with measurements. Keep the Bakta completeness gate separate from recovery counts. |
 | How much assembly sequence was assigned? | Sum lengths of unique contig IDs in the final membership table. Divide by the summed lengths of all Flye assembly contigs and multiply by 100. Deduplicate contigs across MAGs, especially for iterative runs with consensus disabled. |
 | How much of the community was recovered? | Use the SingleM appraisal summary, binned and unbinned OTU tables for the same sample. Record its reported recovery percentage and complementary unbinned fraction with their denominators. Compare abundance-weighted recovery and marker or taxon presence separately. Summarize taxonomic gains/losses at a fixed rank with the same taxonomy release and classification method. |
-| How much graph sequence was explained? | Compare final post-hoc `pigeon_loss`, `pam`, `frac_unitigs_in_B`, `frac_unitigs_only`, `frac_unitigs_both`, other partition fractions, and the cumulative curve using the original JSON definitions. Report missing evaluations as unavailable. |
+| How much graph sequence was explained? | Compare final post-hoc `pigeon_loss`, `frac_unitigs_in_B`, `frac_unitigs_only`, `frac_unitigs_both`, other partition fractions, and the cumulative curve using the original JSON definitions. Report missing evaluations as unavailable. These measure recovery only: a single bin holding the whole assembly gets the best possible value of each. |
+| Were the bins coherent as well as inclusive? | Compare post-hoc `pam` with its axes `pam_recovery`, `pam_coherence` and `pam_closure`, and the per-bin rows and length-band ledger under `pam_detail` in the metrics JSON. Report `pam_detail.evidence` with every value, and compare `pam_detail.pam_core` when only some runs have a usable graph. |
 | Which MAGs changed? | Within a sample, form the matrix of shared contig counts and shared bases for every pair of MAGs across modes. Compute Jaccard similarity on contig sets and length-weighted Jaccard (intersection bases / union bases). Also report directional overlap (intersection / each MAG's size). |
 | Did MAGs expand, shrink, merge, split, appear or disappear? | Predeclare overlap cutoffs. For one-to-one matches, count added and removed contigs and bases. Several source MAGs overlapping one target support a merge, and the reverse supports a split. Report unmatched gains/losses, ambiguous many-to-many groups and tiny overlaps separately. Confirm substantial matches with genome-level ANI and aligned fraction in both directions, recording tool version, minimum alignment and thresholds. |
 | What did the computation cost? | Record start-to-finish wall time, per-task elapsed time, CPUs and peak RSS, plus work directory, published output and database/cache disk usage separately. Report CPU time from scheduler accounting when available. Allocated CPU-hours are allocated cores × elapsed hours summed across tasks and retries. The largest task RSS and the concurrent run-wide memory peak are different measurements. |
@@ -117,3 +118,24 @@ DAS Tool receives all candidate sets with valid assignments from successful binn
 For cost comparisons run each mode fresh in a new work directory and launch cache on comparable resources. Warm the common databases and software environments identically or report their setup costs separately. Record executor, allocation, parallelism, retries, storage measurement method and cache status. Configure trace fields such as `name,status,attempt,cpus,realtime,%cpu,peak_rss,rchar,wchar` in a shared site configuration when needed. The two consensus controllers each execute as one Nextflow task per sample, so task metrics cover the combined steps. Cached upstream tasks can save substantial time for biological comparisons, while their previous runtime or a resumed wall clock does not measure a fresh end-to-end run.
 
 Report paired differences and their distribution across samples alongside individual sample outcomes. Biological benefit and computational tradeoffs require measurements from the real runs.
+
+## PAM on any MAG pipeline
+
+[pam.py](../bin/pam.py) scores any assembly and binning without references or marker genes. It needs numpy and no other Somatem code.
+
+```bash
+pam.py --assembly contigs.fa.gz --bins bins_dir_or_contig2bin.tsv --out pam.json --bins-tsv pam_bins.tsv \
+    --depth depth.txt --gfa assembly_graph.gfa --read-length 150
+```
+
+`--depth` and `--gfa` are optional. Depth can be `jgi_summarize_bam_contig_depths` output, `samtools coverage` output, Flye's `assembly_info.txt` or a table of contig then one depth per sample. For Flye, pass `--contig-paths assembly_info.txt` to relate contigs to graph edges. For other assemblers the graph is used when its segments or path lines carry the contig names.
+
+| Axis | Definition | Catches |
+| --- | --- | --- |
+| Recovery | Assembled bases placed in a bin / all assembled bases | Sequence left unbinned |
+| Coherence | Per bin, the lower of depth coherence and composition coherence, averaged by bin size. Depth coherence is the share of bin bases within `2.5 * sqrt(0.18^2 + read_length / (depth * contig_length))` of the bin's median log depth. Composition coherence is one minus the bin's tetranucleotide variance over the assembly's. | Merged genomes, mega-bins |
+| Closure | Per binned contig, graph adjacencies kept inside its bin / all its adjacencies, averaged by bases | Genomes split across bins, neighbours left unbinned |
+
+PAM is the harmonic mean of the axes that could be measured. `pam_core` uses recovery and coherence only.
+
+State these limits with any reported value. The 0.18 depth floor comes from the ablation of one short-read graph binner (the mag-research solver's `sys_depth`) and is not calibrated on long reads. Coherence uses the same depth and composition signals that binners cluster on, so it tests self-consistency, not correctness. Where the graph has no links, or no graph is given, a genome split across bins is invisible and smaller bins score at least as well. Before using PAM as evidence in a manuscript, measure its agreement with truth on communities with known genomes (for example CAMI II and ZymoBIOMICS D6331, across several binners): rank correlation with the number of genomes recovered at fixed completeness and contamination, and with CheckM2 plus GUNC on real samples.

@@ -13,6 +13,15 @@ Each iteration reruns each active binner with a seed offset. Pigeon then scores
 the candidate bins against the same assembly graph unitig space, so the loop is
 optimizing recovery of graph-supported sequence into bins rather than CheckM
 marker estimates.
+
+The pam score (bin/pam.py) combines recovery with bin purity and graph closure.
+pigeon_loss, unitig_recovery, bin_explained and both measure recovery only, so
+they rank a single bin holding the whole assembly highest.
+
+With residual rebinning, each later pass bins only what earlier passes left
+behind, and a candidate is the union of that binner's passes so far. With graph
+recruitment, unbinned contigs that the assembly graph attaches to exactly one
+selected bin at a matching depth are added before consensus.
 """
 
 import argparse
@@ -196,7 +205,10 @@ def telemetry_from_metrics(path: Path) -> Dict[str, Any]:
 
     # Normalize the original pigeon.py novel_metrics.json schema into the
     # small telemetry vocabulary used by the iterative search.
-    t.setdefault("pam", metrics.get("pam", 0.0))
+    # The loop tracks PAM and its axes; the per-bin detail stays in the candidate's metrics file.
+    t.pop("pam_detail", None)
+    for key in ("pam", "pam_recovery", "pam_coherence", "pam_closure"):
+        t[key] = metrics.get(key)
     t.setdefault("auc_norm", metrics.get("auc_norm", 0.0))
     t.setdefault("bin_explained_fraction", metrics.get("frac_unitigs_in_B", 0.0))
     t.setdefault("assembly_explained_fraction", metrics.get("frac_unitigs_in_A", 0.0))
@@ -282,6 +294,8 @@ def dominant_loss_component(components: Dict[str, float], focus: Dict[str, float
 
 def score_from_telemetry(t: Dict[str, Any], mode: str) -> float:
     components = score_components_from_telemetry(t)
+    if mode in {"pam", "composite"} and t.get("pam") is None:
+        raise ValueError("Pigeon reported no PAM score; it needs FASTA assembly and bins sharing contig names")
     if mode == "pam":
         return components["pam"]
     if mode == "bin_explained":
@@ -414,8 +428,43 @@ def run_pigeon(args: argparse.Namespace,
         "--top-bins", str(args.pigeon_top_bins),
         "--skip-db",
     ]
+    cmd += ["--read-length", str(args.read_length)]
+    if args.contig_paths:
+        cmd += ["--contig-paths", str(args.contig_paths)]
     run_command(cmd, candidate_dir, log_handle)
     return pigeon_out / "novel_metrics.json"
+
+
+def accumulate_bins(previous: Path, new: Path, dest: Path, iteration: int) -> Path:
+    """Union of a binner's earlier bins and the bins of this residual pass."""
+    ensure_dir(dest)
+    for fasta in fasta_files(previous):
+        symlink_or_copy(fasta, dest / fasta.name)
+    for fasta in fasta_files(new):
+        symlink_or_copy(fasta, dest / f"iter{iteration:02d}_{fasta.name}")
+    return dest
+
+
+def recruit_graph_neighbours(args: argparse.Namespace, binner: str, bins_dir: Path, log_handle
+                             ) -> Tuple[Path, Dict[str, Any]]:
+    """Add graph-attached, depth-matched unbinned contigs to a selected bin set if PAM does not fall."""
+    root = args.outdir / "selection" / "graph_recruited" / args.sample_id
+    ensure_dir(root)
+    report = root / f"{binner}.pam.json"
+    cmd = [
+        sys.executable, str(script_dir() / "pam.py"),
+        "--assembly", str(args.assembly),
+        "--bins", str(bins_dir),
+        "--gfa", str(args.gfa),
+        "--out", str(report),
+        "--recruit-out", str(root / binner),
+        "--read-length", str(args.read_length),
+    ]
+    if args.contig_paths:
+        cmd += ["--contig-paths", str(args.contig_paths)]
+    run_command(cmd, root, log_handle)
+    summary = read_json(report).get("recruitment", {})
+    return (Path(summary["bins_dir"]) if summary.get("accepted") else bins_dir), summary
 
 
 def write_residual_target(args: argparse.Namespace,
@@ -517,6 +566,7 @@ def write_selection_outputs(args: argparse.Namespace, records: List[Dict[str, An
 
     selected_fields = [
         "sample", "binner", "iteration", "seed", "selection_score", "decision", "pam",
+        "pam_recovery", "pam_coherence", "pam_closure",
         "pigeon_loss", "pigeon_loss_score", "pigeon_loss_dominant_component",
         "bin_explained_fraction", "both_fraction", "unexplained_fraction",
         "residual_contig_fraction", "residual_kmer_fraction",
@@ -536,6 +586,7 @@ def write_selection_outputs(args: argparse.Namespace, records: List[Dict[str, An
                 "selection_score": f"{_as_float(row['score']):.6f}",
                 "decision": t.get("decision", ""),
                 "pam": t.get("pam"),
+                **{key: t.get(key) for key in ("pam_recovery", "pam_coherence", "pam_closure")},
                 "pigeon_loss": t.get("pigeon_loss"),
                 "pigeon_loss_score": t.get("pigeon_loss_score"),
                 "pigeon_loss_dominant_component": t.get("pigeon_loss_dominant_component"),
@@ -556,6 +607,7 @@ def write_selection_outputs(args: argparse.Namespace, records: List[Dict[str, An
     trajectory_fields = [
         "sample", "binner", "iteration", "seed", "score", "delta_score",
         "best_score_so_far", "no_gain_count", "gain_state", "decision", "pam",
+        "pam_recovery", "pam_coherence", "pam_closure",
         "pigeon_loss", "pigeon_loss_score", "pigeon_loss_dominant_component",
         "bin_explained_fraction", "both_fraction", "unexplained_fraction",
         "residual_contig_fraction", "residual_kmer_fraction", "target_fasta",
@@ -578,6 +630,7 @@ def write_selection_outputs(args: argparse.Namespace, records: List[Dict[str, An
                 "gain_state": row.get("gain_state"),
                 "decision": t.get("decision", ""),
                 "pam": t.get("pam"),
+                **{key: t.get(key) for key in ("pam_recovery", "pam_coherence", "pam_closure")},
                 "pigeon_loss": t.get("pigeon_loss"),
                 "pigeon_loss_score": t.get("pigeon_loss_score"),
                 "pigeon_loss_dominant_component": t.get("pigeon_loss_dominant_component"),
@@ -713,11 +766,6 @@ def uncompressed_fasta_for_dastool(source: Path, target: Path) -> Path:
     return target
 
 
-def run_no_consensus(selection_out: Path, final_dir: Path):
-    dirs = [Path(row["selected_bins_dir"]) for row in selected_dirs(selection_out / "selected_iterations.tsv")]
-    materialize_final_bins(dirs, final_dir)
-
-
 def summarize_binner_convergence(records: List[Dict[str, Any]], binners: List[str]) -> Dict[str, Dict[str, Any]]:
     summary: Dict[str, Dict[str, Any]] = {}
     convergence_reasons = {"score_plateau", "residual_exhausted", "pigeon_stop_candidate"}
@@ -815,7 +863,7 @@ def write_iterative_report(args: argparse.Namespace,
         x = [_as_int(row["iteration"]) for row in rows]
         score = [_as_float(row.get("score")) for row in rows]
         loss = [_as_float(row.get("telemetry", {}).get("pigeon_loss")) for row in rows]
-        pam = [_as_float(row.get("telemetry", {}).get("pam")) for row in rows]
+        pam = [row.get("telemetry", {}).get("pam") for row in rows]
         recovery = [_as_float(row.get("telemetry", {}).get("bin_explained_fraction")) for row in rows]
         selected_x = [_as_int(row["iteration"]) for row in rows if (row["binner"], _as_int(row["iteration"])) in selected_keys]
         selected_score = [_as_float(row.get("score")) for row in rows if (row["binner"], _as_int(row["iteration"])) in selected_keys]
@@ -862,6 +910,9 @@ def write_iterative_report(args: argparse.Namespace,
             _fmt(info.get("optimal_score")),
             _fmt(telemetry.get("pigeon_loss")),
             _fmt(telemetry.get("pam")),
+            _fmt(telemetry.get("pam_recovery")),
+            _fmt(telemetry.get("pam_coherence")),
+            _fmt(telemetry.get("pam_closure")),
             _fmt(telemetry.get("bin_explained_fraction")),
             telemetry.get("pigeon_loss_dominant_component", ""),
             info.get("status", ""),
@@ -914,7 +965,7 @@ def write_iterative_report(args: argparse.Namespace,
 <p>This report shows how Pigeon selected candidate bins across binners and seed iterations. Higher optimization score is better; lower Pigeon loss is better. Star markers indicate the candidate selected for each binner before consensus.</p>
 {fig.to_html(full_html=False, include_plotlyjs='cdn') if fig is not None else '<p><strong>Plotly is not available;</strong> graphical panels were skipped, but tables below contain the full trajectory.</p>'}
 <h2>Selected Candidates</h2>
-{_html_table(['Binner', 'Selected iteration', 'Score', 'Pigeon loss', 'PAM', 'Bin recovery', 'Dominant loss component', 'Stop reason'], selected_rows)}
+{_html_table(['Binner', 'Selected iteration', 'Score', 'Pigeon loss', 'PAM', 'PAM recovery', 'PAM coherence', 'PAM closure', 'Bin recovery', 'Dominant loss component', 'Stop reason'], selected_rows)}
 <h2>All Candidate Iterations</h2>
 {_html_table(['Binner', 'Iteration', 'Seed', 'Score', 'Delta score', 'Pigeon loss', 'PAM', 'Bin recovery', 'Dominant loss component', 'Gain state', 'Stop reason'], candidate_rows)}
 <h2>Output Files</h2>
@@ -964,6 +1015,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pigeon-top-bins", type=int, default=20)
     parser.add_argument("--selection-score-mode", default="composite",
                         choices=["composite", "unitig_recovery", "pam", "pigeon_loss", "loss", "bin_explained", "both"])
+    parser.add_argument("--contig-paths", type=Path,
+                        help="Flye assembly_info.txt: contig graph paths and depth for PAM.")
+    parser.add_argument("--read-length", type=float, default=1000.0,
+                        help="Typical read length, sets the sampling part of the PAM depth band.")
+    parser.add_argument("--graph-recruit", action="store_true",
+                        help="Add unbinned contigs that the graph attaches to one selected bin at a matching depth.")
     parser.add_argument("--selection-min-delta-score", type=float, default=0.005)
     parser.add_argument("--selection-patience", type=int, default=2)
     parser.add_argument("--residual-rebinning", action="store_true",
@@ -987,11 +1044,15 @@ def parse_args() -> argparse.Namespace:
         raise SystemExit("--threads must be at least 1")
     if args.mode == "pigeon" and args.seed_step < 1:
         raise SystemExit("--seed-step must be at least 1")
+    if args.read_length <= 0:
+        raise SystemExit("--read-length must be positive")
     if args.mode == "pigeon" and args.gfa is None:
         parser.error("--gfa is required for pigeon")
-    for label, path in [("--assembly", args.assembly), ("--bam", args.bam)]:
-        if not path.exists():
+    for label, path in [("--assembly", args.assembly), ("--bam", args.bam), ("--contig-paths", args.contig_paths)]:
+        if path is not None and not path.exists():
             raise SystemExit(f"{label} does not exist: {path}")
+    if args.contig_paths is not None:
+        args.contig_paths = args.contig_paths.resolve()
     if args.gfa is not None:
         if not args.gfa.is_file():
             parser.error(f"--gfa does not exist: {args.gfa}")
@@ -1072,6 +1133,8 @@ def run_iterative(args, binners, attempts, assignments):
     best_score_by_binner: Dict[str, Optional[float]] = {binner: None for binner in binners}
     no_gain_by_binner: Dict[str, int] = {binner: 0 for binner in binners}
     target_fasta_by_binner: Dict[str, Path] = {binner: args.assembly for binner in binners}
+    kept_bins_by_binner: Dict[str, Path] = {}
+    graph_recruitment: Dict[str, Dict[str, Any]] = {}
     active = set(binners)
 
     with command_log(args.outdir) as log_handle:
@@ -1095,13 +1158,19 @@ def run_iterative(args, binners, attempts, assignments):
                         "does not match BAM reference set",
                     )
                     continue
-                bins_dir = run_candidate(args, binner, iteration, target_fasta, candidate_dir,
-                                         log_handle, attempts, assignments)
-                if bins_dir is None:
+                pass_bins = run_candidate(args, binner, iteration, target_fasta, candidate_dir,
+                                          log_handle, attempts, assignments)
+                if pass_bins is None:
                     reason = attempts[-1]["status"]
                     mark_binner_stopped(records, active, binner, reason)
                     log_note(log_handle, candidate_dir, f"stopping {binner} after iteration {iteration}: {reason}")
                     continue
+                # A residual pass bins only leftovers, so its candidate is everything this binner has binned so far.
+                bins_dir = pass_bins
+                if binner in kept_bins_by_binner and target_fasta.resolve() != args.assembly:
+                    bins_dir = accumulate_bins(kept_bins_by_binner[binner], pass_bins,
+                                               candidate_dir / "cumulative_bins", iteration)
+                kept_bins_by_binner[binner] = bins_dir
                 metrics = run_pigeon(
                     args,
                     binner,
@@ -1119,7 +1188,7 @@ def run_iterative(args, binners, attempts, assignments):
                     residual_summary = write_residual_target(
                         args,
                         target_fasta,
-                        bins_dir,
+                        pass_bins,
                         residual_fasta,
                         candidate_dir / "residual" / "residual_summary.json",
                     )
@@ -1199,14 +1268,20 @@ def run_iterative(args, binners, attempts, assignments):
         write_manifest(manifest, records)
         selection_out = write_selection_outputs(args, records)
 
+        chosen = [(row["binner"], Path(row["selected_bins_dir"]))
+                  for row in selected_dirs(selection_out / "selected_iterations.tsv")]
+        if args.graph_recruit:
+            for index, (binner, bins_dir) in enumerate(chosen):
+                grown, graph_recruitment[binner] = recruit_graph_neighbours(args, binner, bins_dir, log_handle)
+                chosen[index] = (binner, grown)
+
         consensus_bins = None
         if args.consensus_tool == "dastool":
-            selected = selected_dirs(selection_out / "selected_iterations.tsv")
-            consensus_bins = run_dastool(args, [(r["binner"], Path(r["selected_bins_dir"])) for r in selected], log_handle)
+            consensus_bins = run_dastool(args, chosen, log_handle)
             if consensus_bins:
                 materialize_final_bins([consensus_bins], final_bins)
         else:
-            run_no_consensus(selection_out, final_bins)
+            materialize_final_bins([bins_dir for _, bins_dir in chosen], final_bins)
 
         binner_convergence = summarize_binner_convergence(records, binners)
 
@@ -1224,6 +1299,8 @@ def run_iterative(args, binners, attempts, assignments):
         "residual_ksize": args.residual_ksize,
         "residual_min_unexplained_fraction": args.residual_min_unexplained_fraction,
         "residual_min_contig_len": args.residual_min_contig_len,
+        "graph_recruit": args.graph_recruit,
+        "graph_recruitment": graph_recruitment,
         "final_bins": str(final_bins),
         "dastool_bins": str(consensus_bins) if consensus_bins else "",
         "binner_convergence": binner_convergence,
@@ -1280,6 +1357,7 @@ def main():
         "consensus_executed": None,
         "pigeon_selection_enabled": iterative,
         "residual_rebinning_enabled": iterative and args.residual_rebinning,
+        "graph_recruit_enabled": iterative and args.graph_recruit,
     }
     if iterative:
         details["iteration_parameters"] = {k: v for k, v in vars(args).items()

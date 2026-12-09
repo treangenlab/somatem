@@ -16,7 +16,7 @@ Outputs an HTML with:
   * Unitigs partition: A-only / B-only / both / unexplained (+ Sankey)
   * Top-bins by explained unitig hashes
   * Greedy cumulative curve: fraction of unitig hashes explained vs #bins
-  * Summary metrics table incl. AUC + PAM score
+  * Summary metrics table incl. AUC + PAM score and its axes
 
 Inputs:
   --gfa assembly.gfa   (required unless --unitigs-fa/--unitigs-sig given)
@@ -35,6 +35,12 @@ Dependencies:
     * pandas
     * pigz
     * markdown (optional, for rendering plot guide in HTML report)
+
+PAM comes from bin/pam.py: the harmonic mean of recovery, bin coherence (a
+purity proxy from depth and composition) and graph closure. novel_metrics.json
+holds the score as "pam", its axes as "pam_recovery", "pam_coherence" and
+"pam_closure", and the full result with per-bin rows under "pam_detail".
+--contig-paths and --depth add evidence.
 """
 
 import re
@@ -47,6 +53,8 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from sourmash import load_file_as_signatures, MinHash
 from sourmash.signature import SourmashSignature
+
+import pam as pam_metric
 
 # Optional RocksDB
 try:
@@ -327,7 +335,6 @@ def compute_novel_metrics(sets: Dict[str, Set[int]], bin_names: List[str], prima
     else:
         auc_norm = 0.0
 
-    # Pigeon Appraisal Metric (PAM) in [0,1]
     frac_U_only  = (len(U_only) / Un)
     frac_U_in_A  = (len(UA)     / Un)
     frac_U_in_B  = (len(UB)     / Un)
@@ -335,9 +342,6 @@ def compute_novel_metrics(sets: Dict[str, Set[int]], bin_names: List[str], prima
     frac_U_Bonly = (len(U_B_not_A) / Un)
     frac_U_both  = (len(U_both) / Un)
 
-    explained = 1.0 - frac_U_only
-    balance   = 1.0 - abs(frac_U_Aonly - frac_U_Bonly)
-    pam = 0.6 * explained + 0.3 * auc_norm + 0.1 * balance
 
     # Pigeon novelty loss: a bounded adaptive objective for iterative binning.
     # Lower is better. Components are normalized deficits; the final loss is an
@@ -374,7 +378,6 @@ def compute_novel_metrics(sets: Dict[str, Set[int]], bin_names: List[str], prima
         "per_bin_explained": per_bin_explained[:50],
         "ordered_bins": ordered_bins,
         "auc_norm": auc_norm,
-        "pam": pam,
         "pigeon_loss": pigeon_loss,
         "pigeon_loss_score": 1.0 - pigeon_loss,
         "pigeon_loss_components": loss_components,
@@ -388,6 +391,23 @@ def compute_novel_metrics(sets: Dict[str, Set[int]], bin_names: List[str], prima
             "pigeon_loss_focus": loss_focus,
         }),
     }
+
+
+def pam_metrics(args, sketch_inputs: bool) -> Dict:
+    """PAM needs contig sequences and bin membership, so sketch-only inputs are skipped."""
+    if sketch_inputs:
+        return {"schema_version": pam_metric.SCHEMA, "pam": None, "skipped": "needs FASTA assembly and bins"}
+    try:
+        return pam_metric.appraise(
+            Path(args.assembly), Path(args.bins_dir),
+            depth_path=Path(args.depth) if args.depth else None,
+            gfa=Path(args.gfa) if args.gfa else None,
+            contig_paths=Path(args.contig_paths) if args.contig_paths else None,
+            read_length=args.read_length,
+        )
+    except ValueError as exc:
+        print(f"[pam] WARNING: PAM was not computed: {exc}", file=sys.stderr)
+        return {"schema_version": pam_metric.SCHEMA, "pam": None, "error": str(exc)}
 
 
 # ---------------- Report ----------------
@@ -479,13 +499,17 @@ def make_report(outdir: Path,
     else:
         fig.add_trace(go.Scatter(x=[], y=[]), row=2, col=2)
 
-    # Metrics (AUC + PAM)
+    # Metrics (AUC, PAM and its axes, Pigeon loss)
     rows = [
         f"|{title_primary}| (hashes)", "|A|", "|B| (union)",
         f"{title_primary} in A (frac)", f"{title_primary} in B (frac)", "Unexplained (frac)",
         "A only (frac)", "B only (frac)", "A not B (frac)",
-        "AUC (cum curve)", "PAM score", "Pigeon loss", "Loss score"
+        "AUC (cum curve)", "PAM score", "PAM recovery", "PAM coherence", "PAM closure",
+        "Pigeon loss", "Loss score",
     ]
+
+    def score(key: str) -> str:
+        return "n/a" if novel_metrics.get(key) is None else f"{novel_metrics[key]:.3f}"
     vals = [
         str(novel_metrics.get(f"|{primary_key}|", 0)),
         str(novel_metrics.get("|A|", 0)),
@@ -497,7 +521,7 @@ def make_report(outdir: Path,
         f"{novel_metrics.get(f'frac_{primary_key}_B_not_A', 0.0):.3f}",
         f"{novel_metrics.get(f'frac_{primary_key}_both', 0.0):.3f}",
         f"{novel_metrics.get('auc_norm', 0.0):.3f}",
-        f"{novel_metrics.get('pam', 0.0):.3f}",
+        score("pam"), score("pam_recovery"), score("pam_coherence"), score("pam_closure"),
         f"{novel_metrics.get('pigeon_loss', 0.0):.3f}",
         f"{novel_metrics.get('pigeon_loss_score', 1.0):.3f}",
     ]
@@ -629,6 +653,12 @@ def main():
                     help="don’t build RocksDB even if available")
     ap.add_argument("--top-bins", type=int, default=20,
                     help="number of bins to show in plots")
+    ap.add_argument("--depth",
+                    help="per-contig depth for PAM: jgi depths, samtools coverage, or contig<TAB>depth")
+    ap.add_argument("--contig-paths",
+                    help="Flye assembly_info.txt for PAM: contig graph paths, and depth if --depth is absent")
+    ap.add_argument("--read-length", type=float, default=1000.0,
+                    help="typical read length, sets the sampling part of the PAM depth band")
 
     args = ap.parse_args()
     if args.ksize <= 0:
@@ -637,6 +667,11 @@ def main():
         raise SystemExit("--scaled must be a positive integer")
     if args.top_bins <= 0:
         raise SystemExit("--top-bins must be a positive integer")
+    if args.read_length <= 0:
+        raise SystemExit("--read-length must be positive")
+    for label, value in (("--depth", args.depth), ("--contig-paths", args.contig_paths)):
+        if value:
+            require_path(value, label)
     require_path(args.assembly, "--assembly")
     if args.gfa:
         require_path(args.gfa, "--gfa")
@@ -747,6 +782,9 @@ def main():
 
     # Compute metrics & report
     M = compute_novel_metrics(sets, bin_names, primary_key=primary_key)
+    detail = pam_metrics(args, is_sig(args.assembly) or is_sig(args.bins_dir))
+    M.update(pam=detail.get("pam"), pam_detail=detail,
+             **{f"pam_{axis}": detail.get(axis) for axis in ("recovery", "coherence", "closure")})
     with open(outdir / "novel_metrics.json", "w") as w:
         json.dump(M, w, indent=2)
     write_loss_profile(outdir, M)

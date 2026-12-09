@@ -88,7 +88,7 @@ When running isolate analysis or SeqScreen inside a Slurm batch job with the loc
 | `multi_binner` | DAS Tool consensus from one run each of SemiBin2, MetaBAT2 and VAMB |
 | `pigeon` (default) | Best Pigeon-scored iteration for each binner, followed by DAS Tool with the default settings |
 
-All three routes send final MAGs to CheckM2, SingleM, post-hoc Pigeon evaluation and completeness-gated Bakta annotation. The legacy `--mag_iterative_binning_enabled false` selects `semibin2`. An explicit mode takes precedence over the legacy switch and conflicting settings produce a warning. The manuscript guide includes matched HPC commands, output paths and measurement definitions. [MAG binning benchmark](docs/mag-binning-benchmark.md)
+All three routes send final MAGs to CheckM2, SingleM, post-hoc Pigeon evaluation and completeness-gated Bakta annotation. The post-hoc evaluation includes PAM, a reference-free score of recovery, bin purity and graph closure that `bin/pam.py` can also compute for any other assembler and binner. The legacy `--mag_iterative_binning_enabled false` selects `semibin2`. An explicit mode takes precedence over the legacy switch and conflicting settings produce a warning. The manuscript guide includes matched HPC commands, output paths and measurement definitions. [MAG binning benchmark](docs/mag-binning-benchmark.md)
 
 ## Storage and databases
 

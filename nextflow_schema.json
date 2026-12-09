@@ -533,7 +533,8 @@
         "pigeon_selection_score_mode": {
             "type": "string",
             "default": "pigeon_loss",
-            "description": "Metric used to rank candidate iterations in pigeon mode."
+            "description": "Metric used to rank candidate iterations in pigeon mode. pam scores recovery, bin purity and graph closure together, and composite blends it with recovery. pigeon_loss, unitig_recovery, bin_explained and both score recovery only.",
+            "enum": ["pigeon_loss", "loss", "pam", "composite", "unitig_recovery", "bin_explained", "both"]
         },
         "pigeon_selection_min_delta_score": {
             "type": "number",
@@ -569,6 +570,16 @@
             "type": "integer",
             "default": 10,
             "description": "Stop rebinning residuals below this contig count in pigeon mode."
+        },
+        "pigeon_graph_recruit": {
+            "type": "boolean",
+            "default": false,
+            "description": "In pigeon mode, add unbinned contigs that the assembly graph attaches to exactly one selected bin at a matching depth, when PAM does not fall."
+        },
+        "pigeon_read_length": {
+            "type": "integer",
+            "default": 5000,
+            "description": "Typical read length in bases. Sets the sampling part of the PAM depth band."
         },
         "pigeon_ksize": {
             "type": "integer",

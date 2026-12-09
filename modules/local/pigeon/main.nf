@@ -7,7 +7,7 @@ process PIGEON {
     conda "${moduleDir}/environment.yml"
 
     input:
-    tuple val(meta), path(gfa), path(assembly), path(bins, stageAs: "bins/*")
+    tuple val(meta), path(gfa), path(assembly), path(info), path(bins, stageAs: "bins/*")
 
     output:
     tuple val(meta), path("${prefix}_report.html")     , emit: report
@@ -26,6 +26,7 @@ process PIGEON {
     pigeon.py \\
       --gfa ${gfa} \\
       --assembly ${assembly} \\
+      --contig-paths ${info} \\
       --bins_dir bins/ \\
       --outdir ./ \\
       $args

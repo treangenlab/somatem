@@ -7,7 +7,7 @@ process PIGEON_ITERATIVE_BINNING {
     conda "${moduleDir}/environment.yml"
 
     input:
-    tuple val(meta), path(gfa), path(assembly), path(bam)
+    tuple val(meta), path(gfa), path(info), path(assembly), path(bam)
 
     output:
     tuple val(meta), path("iterative_binning/final_bins/*"), optional: true, emit: final_bins
@@ -34,6 +34,7 @@ process PIGEON_ITERATIVE_BINNING {
     """
     pigeon_iterate.py \\
         --gfa ${gfa} \\
+        --contig-paths ${info} \\
         --assembly ${assembly} \\
         --bam ${bam} \\
         --workflow-process "${task.process}" --outdir iterative_binning \\
@@ -56,12 +57,12 @@ process PIGEON_ITERATIVE_BINNING {
     ${meta.id}	semibin2	1	42	assembly.fa	residual.fa	metrics.json	bins
     END_MANIFEST
     cat <<-END_SELECTED > iterative_binning/selection/selected_iterations.tsv
-    sample	binner	iteration	seed	selection_score	decision	pam	pigeon_loss	pigeon_loss_score	pigeon_loss_dominant_component	bin_explained_fraction	both_fraction	unexplained_fraction	residual_contig_fraction	residual_kmer_fraction	trajectory_stop_iteration	trajectory_stop_reason	target_fasta	residual_fasta	metrics	bins	selected_bins_dir
-    ${meta.id}	semibin2	1	42	1.000000	stub	1.0	0.0	1.0	none	1.0	1.0	0.0	0.0	0.0	1	stub	assembly.fa	residual.fa	metrics.json	bins	selected_bins
+    sample	binner	iteration	seed	selection_score	decision	pam	pam_recovery	pam_coherence	pam_closure	pigeon_loss	pigeon_loss_score	pigeon_loss_dominant_component	bin_explained_fraction	both_fraction	unexplained_fraction	residual_contig_fraction	residual_kmer_fraction	trajectory_stop_iteration	trajectory_stop_reason	target_fasta	residual_fasta	metrics	bins	selected_bins_dir
+    ${meta.id}	semibin2	1	42	1.000000	stub	1.0	1.0	1.0	1.0	0.0	1.0	none	1.0	1.0	0.0	0.0	0.0	1	stub	assembly.fa	residual.fa	metrics.json	bins	selected_bins
     END_SELECTED
     cat <<-END_TRAJECTORY > iterative_binning/selection/selection_trajectory.tsv
-    sample	binner	iteration	seed	score	delta_score	best_score_so_far	no_gain_count	gain_state	decision	pam	pigeon_loss	pigeon_loss_score	pigeon_loss_dominant_component	bin_explained_fraction	both_fraction	unexplained_fraction	residual_contig_fraction	residual_kmer_fraction	target_fasta	residual_fasta
-    ${meta.id}	semibin2	1	42	1.0		1.0	0	improved	stub	1.0	0.0	1.0	none	1.0	1.0	0.0	0.0	0.0	assembly.fa	residual.fa
+    sample	binner	iteration	seed	score	delta_score	best_score_so_far	no_gain_count	gain_state	decision	pam	pam_recovery	pam_coherence	pam_closure	pigeon_loss	pigeon_loss_score	pigeon_loss_dominant_component	bin_explained_fraction	both_fraction	unexplained_fraction	residual_contig_fraction	residual_kmer_fraction	target_fasta	residual_fasta
+    ${meta.id}	semibin2	1	42	1.0		1.0	0	improved	stub	1.0	1.0	1.0	1.0	0.0	1.0	none	1.0	1.0	0.0	0.0	0.0	assembly.fa	residual.fa
     END_TRAJECTORY
     cat <<-END_SELECTION_SUMMARY > iterative_binning/selection/selection_summary.json
     {"schema_version":"pigeon.selection.v1","score_mode":"pigeon_loss","n_candidates":1,"n_selected":1,"selected":[]}

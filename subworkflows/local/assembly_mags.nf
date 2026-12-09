@@ -149,9 +149,10 @@ workflow ASSEMBLY_MAGS {
         ch_binning_provenance = MULTI_BINNER.out.provenance
     } else {
         ch_iterative_input = FLYE.out.gfa
+            .join(FLYE.out.txt, by: [0])
             .join(ch_asm_bam, by: [0])
-            .map { meta, gfa, assembly, bam ->
-                [meta, gfa, assembly, bam]
+            .map { meta, gfa, info, assembly, bam ->
+                [meta, gfa, info, assembly, bam]
             }
 
         PIGEON_ITERATIVE_BINNING(ch_iterative_input)
@@ -191,6 +192,7 @@ workflow ASSEMBLY_MAGS {
     // PIGEON ANALYSIS: compare k-mer composition from unitigs, contigs and bins
     ch_pigeon_input = FLYE.out.gfa // join gfa, assembly, and bins to prepare pigeon input
         .join(FLYE.out.fasta, by: [0])
+        .join(FLYE.out.txt, by: [0])
         .join(ch_bins_for_downstream, by: [0])
 
     PIGEON(ch_pigeon_input)

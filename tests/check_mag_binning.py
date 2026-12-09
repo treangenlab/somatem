@@ -31,7 +31,15 @@ def mock_tool(tool):
         Path(option("--outputDepth")).write_bytes(Path(sys.argv[-1]).read_bytes())
         return
     if tool == "pigeon_mock.py":
-        Path(option("--outdir"), "novel_metrics.json").write_text('{"pam": 0.4, "frac_unitigs_in_B": 0.6}')
+        metrics = {"pam": 0.4, "frac_unitigs_in_B": 0.6}
+        if case == "pam":
+            # A PAM that prefers the second pass, shaped like pigeon.py's output with its nested detail.
+            score = 0.7 if "iter_02" in option("--outdir") else 0.5
+            metrics.update(pam=score, pam_recovery=0.6, pam_coherence=0.9, pam_closure=None,
+                           pam_detail={"pam": score, "bins": [{"bin": "x"}]})
+        elif case == "no_pam":
+            metrics["pam"] = None
+        Path(option("--outdir"), "novel_metrics.json").write_text(json.dumps(metrics))
         return
     if tool == "DAS_Tool":
         fasta = Path(option("-c")).read_text()
@@ -108,15 +116,16 @@ def exercise(tmp):
     sys.path.insert(0, str(ROOT / "bin"))
     import pigeon_iterate as controller
 
-    def run(mode, case="all"):
-        out = tmp / f"{mode}-{case}"
+    def run(mode, case="all", extra=(), label=None):
+        out = tmp / f"{mode}-{label or case}"
         out.mkdir()
         args = ["pigeon_iterate.py", "--mode", mode, "--outdir", str(out), "--assembly", str(assembly),
                 "--bam", str(bam), "--sample-id", "alpha", "--threads", "2", "--sample-environment", "soil",
                 "--semibin2-seed", "17", "--metabat2-seed", "20", "--vamb-seed", "21",
                 "--vamb-minfasta", "1000", "--dastool-args=--search_engine diamond"]
         if mode == "pigeon":
-            args += ["--gfa", str(graph), "--max-iterations", "2", "--pigeon-script", str(fake / "pigeon_mock.py")]
+            args += ["--gfa", str(graph), "--max-iterations", "2", "--pigeon-script", str(fake / "pigeon_mock.py"),
+                     *extra]
         else:
             # Even explicit iterative flags must never activate scoring or residual recruitment.
             args += ["--residual-rebinning", "--max-iterations", "5", "--consensus-tool", "none"]
@@ -177,6 +186,38 @@ def exercise(tmp):
     else:
         raise AssertionError("DAS Tool failure was swallowed")
 
+    # PAM selection: the score is Pigeon's PAM, and its absence is an error, never a silent zero.
+    scored = run("pigeon", "pam", ["--selection-score-mode", "pam"])
+    with (scored / "selection/selected_iterations.tsv").open() as handle:
+        chosen = list(csv.DictReader(handle, delimiter="\t"))
+    assert [row["binner"] for row in chosen] == BINNERS
+    assert all(row["iteration"] == "2" and row["pam"] == "0.7" and row["pam_coherence"] == "0.9"
+               and float(row["selection_score"]) == 0.7 for row in chosen), chosen
+    with (scored / "selection/selection_trajectory.tsv").open() as handle:
+        assert [row["pam"] for row in csv.DictReader(handle, delimiter="\t")] == ["0.5"] * 3 + ["0.7"] * 3
+    assert "PAM coherence" in (scored / "iterative_report.html").read_text()
+    summary = json.loads((scored / "selection/selection_summary.json").read_text())
+    assert all("pam_detail" not in row["telemetry"] for row in summary["selected"])
+    for mode in ("pam", "composite"):
+        try:
+            run("pigeon", "no_pam", ["--selection-score-mode", mode], label=f"no-pam-{mode}")
+        except ValueError as exc:
+            assert "no PAM score" in str(exc)
+            details = json.loads((tmp / f"pigeon-no-pam-{mode}/binning_details.json").read_text())
+            assert details["status"] == "failed"
+        else:
+            raise AssertionError("a missing PAM score was accepted")
+
+    # A residual pass adds to the binner's earlier bins instead of replacing them.
+    earlier, later = tmp / "pass1", tmp / "pass2"
+    for directory, name in ((earlier, "bin.1.fa"), (later, "bin.1.fa")):
+        directory.mkdir()
+        (directory / name).write_text(f">{directory.name}\nACGT\n")
+    union = controller.accumulate_bins(earlier, later, tmp / "union", 2)
+    assert sorted(p.name for p in union.iterdir()) == ["bin.1.fa", "iter02_bin.1.fa"]
+    assert (union / "bin.1.fa").read_text().startswith(">pass1")
+    assert (union / "iter02_bin.1.fa").read_text().startswith(">pass2")
+
     inputs = tmp / "inputs"
     inputs.mkdir()
     (inputs / "bins").symlink_to(multi / "consensus/alpha_DASTool_bins")
@@ -204,7 +245,8 @@ def exercise(tmp):
     html = output.read_text()
     for term in ["Single-pass SemiBin2", "winner", "96.2", "1.7", "0.119", "0.333", "N50 (bp)", "Binned community: 78%"]:
         assert term in html, term
-    print("PASS single-pass invocations, starting-condition parity, iteration/selection, empty/failed candidates, provenance and HTML")
+    print("PASS single-pass invocations, starting-condition parity, iteration/selection, PAM selection, "
+          "residual accumulation, empty/failed candidates, provenance and HTML")
 
 
 if __name__ == "__main__":
