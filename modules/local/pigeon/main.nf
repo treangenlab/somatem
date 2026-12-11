@@ -29,6 +29,7 @@ process PIGEON {
       --contig-paths ${info} \\
       --bins_dir bins/ \\
       --outdir ./ \\
+      --sample-id "${meta.id}" \\
       $args
 
     # Append prefix to outputs

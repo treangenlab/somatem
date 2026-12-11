@@ -12,11 +12,13 @@ Compares:
   * Bins (FASTA directory or .sig.zip of bins)
 
 Outputs an HTML with:
-  * 1−Jaccard heatmap + MDS (unitigs/assembly/bins)
-  * Unitigs partition: A-only / B-only / both / unexplained (+ Sankey)
-  * Top-bins by explained unitig hashes
+  * Headline figures: PAM, graph in bins, assembled but unbinned, Pigeon loss
   * Greedy cumulative curve: fraction of unitig hashes explained vs #bins
-  * Summary metrics table incl. AUC + PAM score and its axes
+  * Unitigs partition: in bins / assembled not binned / bins only / neither
+  * PAM axes, the Pigeon loss profile and a per-bin table with PAM's bin scores
+  * Jaccard heatmap + MDS map (unitigs/assembly/bins)
+
+The report is one self-contained file (bin/pigeon_html.py): no CDN, opens offline.
 
 Inputs:
   --gfa assembly.gfa   (required unless --unitigs-fa/--unitigs-sig given)
@@ -28,13 +30,11 @@ Dependencies:
     * sourmash-minimal
     * biopython
     * gfatools (for unitig extraction)
-    * plotly
     * python-rocksdb
     * numpy
     * tqdm
     * pandas
     * pigz
-    * markdown (optional, for rendering plot guide in HTML report)
 
 PAM comes from bin/pam.py: the harmonic mean of recovery, bin coherence (a
 purity proxy from depth and composition) and graph closure. novel_metrics.json
@@ -43,18 +43,16 @@ holds the score as "pam", its axes as "pam_recovery", "pam_coherence" and
 --contig-paths and --depth add evidence.
 """
 
-import re
 import os, sys, json, argparse, subprocess, gzip, struct, shutil, math
 from pathlib import Path
 from typing import Dict, List, Tuple, Set, Iterable, Optional
 
 import numpy as np
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 from sourmash import load_file_as_signatures, MinHash
 from sourmash.signature import SourmashSignature
 
 import pam as pam_metric
+import pigeon_html as ph
 
 # Optional RocksDB
 try:
@@ -90,20 +88,13 @@ def safe_name(s: str) -> str:
     return "".join(ch if ch.isalnum() or ch in allowed else "_" for ch in s)[:200]
 
 def format_name(s: str) -> str:
-    """If the filename contains 'contig_' prefix it with 'bin_', otherwise keep the file basename (for assembly/unitig)."""
-    p = Path(s)
-    name = p.name
-    if "contig_" in name:
-        name = "bin_" + name
-    return safe_name(name)
+    """Signature name or source path -> a safe basename."""
+    return safe_name(Path(s).name)
 
 def display_name(s: str) -> str:
-    """Shorten bin labels for display. E.g., 'bin_contig_1.fa.gz' -> '1'."""
-    p = Path(s)
-
-    # replace either "contig_" or "bin_contig_" with ""
-    name = re.sub(r'(?:bin_)?contig_', '', p.name)
-    return name
+    """Label for the report: the bin FASTA's name without its extension, matching pam.bin_id."""
+    name = Path(s).name
+    return pam_metric.bin_id(Path(name)) if name.endswith(pam_metric.FASTA_SUFFIXES) else name
 
 
 def require_path(path: str, label: str) -> Path:
@@ -172,7 +163,6 @@ def sketch_many(files: List[str], ks: List[int], scaled: int, seed: int, out_sig
         "sourmash", "sketch", "dna",
         "--from-file", str(lst),
         "-o", str(out_sig),
-        "--name-from-first",
     ]
     for ki in ks:
         cmd += ["-p", f"k={ki},scaled={scaled},seed={seed}"]
@@ -371,7 +361,7 @@ def compute_novel_metrics(sets: Dict[str, Set[int]], bin_names: List[str], prima
         "counts": {
             "A_only": len(U_A_not_B),
             "B_only": len(U_B_not_A),
-            "A_not_B": len(U_both),
+            "both": len(U_both),
             "unexplained": len(U_only),
         },
         "cum_bins_curve": curve,
@@ -411,203 +401,220 @@ def pam_metrics(args, sketch_inputs: bool) -> Dict:
 
 
 # ---------------- Report ----------------
+FLAGS = {"depth_mixed": "mixed depth", "composition_mixed": "mixed composition", "open_graph": "open graph"}
+PAM_AXES = [
+    ("recovery", "Recovery", "Assembled bases placed in a bin"),
+    ("coherence", "Coherence", "Bins that look like one genome"),
+    ("closure", "Closure", "Graph links that stay inside a bin"),
+]
+
+
+def classical_mds(D: np.ndarray) -> np.ndarray:
+    N = len(D)
+    H = np.eye(N) - np.ones((N, N)) / N
+    w, V = np.linalg.eigh(-0.5 * H @ (D ** 2) @ H)
+    idx = np.argsort(-w)[:2]
+    return V[:, idx] * np.sqrt(np.maximum(w[idx], 0) + 1e-12)
+
+
+def pam_card(detail: Dict) -> str:
+    if detail.get("pam") is None:
+        reason = detail.get("error") or detail.get("skipped") or "no bin had depth or composition evidence"
+        return ph.card("PAM axes", ph.Raw(f'<p class="prose">Not computed: {ph.esc(reason)}</p>'))
+    limiting = detail.get("limiting_axis")
+    rows = []
+    for key, name, what in PAM_AXES:
+        if key == "coherence":
+            what += f" · depth {ph.score(detail.get('depth_coherence'))} · composition {ph.score(detail.get('composition_coherence'))}"
+        value = detail.get(key)
+        rows.append([ph.named(name, what if value is not None else "No graph links to measure"),
+                     ph.meter(value, key == limiting), ph.score(value),
+                     ph.tag("holds PAM back", lead=True) if key == limiting else ""])
+    evidence, links = detail.get("evidence", {}), detail.get("links", {})
+    samples = evidence.get("depth_samples") or 0
+    used = ([f"depth from {ph.plural(samples, 'sample')}"] if samples else []) \
+        + (["composition"] if evidence.get("composition") else []) \
+        + ([f"{ph.count(links.get('internal', 0))} graph links inside bins, {ph.count(links.get('cross_bin', 0))} between bins, "
+            f"{ph.count(links.get('to_unbinned', 0))} to unbinned contigs"] if evidence.get("graph") else [])
+    body = ph.table(["Axis", "", "Score", ""], rows, num={2}, lead={i for i, a in enumerate(PAM_AXES) if a[0] == limiting})
+    return ph.card("PAM axes", ph.Raw(body + f'<p class="sub" style="margin-top:12px">Evidence used: {ph.esc(", ".join(used) or "none")}</p>'),
+                   "PAM is the harmonic mean of three 0 to 1 axes, so a binning has to do all three at once. "
+                   "The lowest axis decides the score")
+
+
+def loss_card(M: Dict) -> str:
+    profile = M.get("pigeon_loss_profile", [])
+    rows = [[ph.named(*ph.LOSS_LABELS.get(r["component"], (ph.words(r["component"]), ""))),
+             ph.meter(r["defect"], i == 0 and r["contribution"] > 0),
+             ph.score(r["defect"]), ph.pct(r["focus"], 0), ph.score(r["contribution"])]
+            for i, r in enumerate(profile)]
+    lead = {0} if profile and profile[0]["contribution"] > 0 else set()
+    return ph.card("Pigeon loss profile",
+                   ph.table(["Shortfall", "", "Size", "Weight", "Adds to loss"], rows, num={2, 3, 4}, lead=lead),
+                   f"Six ways a binning can fall short of the graph, each 0 to 1. The weights come from this profile, "
+                   f"so the largest shortfall leads. Their weighted sum is the loss, {ph.score(M.get('pigeon_loss'))}")
+
+
 def make_report(outdir: Path,
                 names: List[str],
                 sets: Dict[str, Set[int]],
-                sizes: Dict[str, int],
                 ksize: int, scaled: int, seed: int,
                 novel_metrics: Dict,
                 primary_key: str,
-                top_bins: int = 20):
+                top_bins: int = 20,
+                sample_id: str = ""):
     ensure_dir(outdir)
-    labels = [display_name(n) for n in names]
+    M = novel_metrics
+    bins = names[2:]
+    label = {n: display_name(n) for n in names}
+    graph = sets[primary_key]
+    total = float(len(graph)) or 1.0
+    frac = {"both": M[f"frac_{primary_key}_both"], "asm": M[f"frac_{primary_key}_A_not_B"],
+            "bins": M[f"frac_{primary_key}_B_not_A"], "none": M[f"frac_{primary_key}_only"]}
+    hashes = dict(zip(("both", "asm", "bins", "none"),
+                      (M["counts"][k] for k in ("both", "A_only", "B_only", "unexplained"))))
+    in_bins, in_contigs = M[f"frac_{primary_key}_in_B"], M[f"frac_{primary_key}_in_A"]
+    detail = M.get("pam_detail") or {}
+    pam, limiting = M.get("pam"), detail.get("limiting_axis")
+    profile = M.get("pigeon_loss_profile", [])
 
-    # Pairwise Jaccard & MDS
-    N = len(names)
-    J = np.ones((N, N), dtype=float)
-    for i in range(N):
-        for j in range(i + 1, N):
-            v = jaccard(sets[names[i]], sets[names[j]])
-            J[i, j] = v; J[j, i] = v
-    D = 1.0 - J
-    J2 = D ** 2
-    H = np.eye(N) - np.ones((N, N)) / N
-    B = -0.5 * H @ J2 @ H
-    w, V = np.linalg.eigh(B)
-    idx = np.argsort(-w)
-    vals = np.maximum(w[idx[:2]], 0)
-    coords = V[:, idx[:2]] * np.sqrt(vals + 1e-12)
-
-    title_primary = "Unitigs" if primary_key == "unitigs" else primary_key
-
-    fig = make_subplots(
-        rows=3, cols=3,
-        specs=[
-            [{"type": "heatmap"}, {"type": "scatter"}, {"type": "bar"}],
-            [{"type": "bar"}, {"type": "scatter"}, {"type": "table"}],
-            [{"type": "table"}, {"type": "bar"}, {"type": "table"}],
-        ],
-        column_widths=[0.38, 0.32, 0.30],
-        subplot_titles=(
-            f"1 - Jaccard ({title_primary}/assembly/bins)",
-            "MDS on 1 - Jaccard",
-            "Top bins by explained hashes",
-            f"{title_primary} partition (A only / B only / both / unexplained)",
-            "Cumulative explained vs #bins",
-            "Key metrics",
-            f"{title_primary} → {{A only, A not B, B only, Unexplained}} (Sankey)",
-            f"Per-bin explained (top bins, % of {title_primary})",
-            "Parameters",
-        ),
-    )
-
-    # Heatmap & MDS
-    fig.add_trace(go.Heatmap(z=D, x=labels, y=labels, colorscale="Viridis",
-                             colorbar=dict(title="1-J")), row=1, col=1)
-    fig.add_trace(go.Scatter(x=coords[:, 0], y=coords[:, 1], mode="markers+text",
-                             text=[display_name(n) for n in names],
-                             textposition="top center"), row=1, col=2)
-
-    # Top bins bar
-    top = novel_metrics.get("per_bin_explained", [])[:top_bins]
-    fig.add_trace(go.Bar(x=[display_name(b) for b, _ in top], y=[v for _, v in top], showlegend=False), row=1, col=3)
-    fig.update_yaxes(row=1, col=3, title="Hashes explained (count)")
-
-    # Primary partition bar (percent)
-    parts = [
-        ("A only", novel_metrics.get(f"frac_{primary_key}_A_not_B", 0.0)),
-        ("B only", novel_metrics.get(f"frac_{primary_key}_B_not_A", 0.0)),
-        ("A not B", novel_metrics.get(f"frac_{primary_key}_both", 0.0)),
-        ("Unexplained", novel_metrics.get(f"frac_{primary_key}_only", 0.0)),
-    ]
-    fig.add_trace(go.Bar(x=[p[0] for p in parts],
-                         y=[p[1] for p in parts],
-                         text=[f"{p[1]*100:.1f}%" for p in parts],
-                         textposition="auto",
-                         showlegend=False), row=2, col=1)
-    fig.update_yaxes(row=2, col=1, tickformat=".0%")
-
-    # Cumulative explained curve (percent)
-    cum = novel_metrics.get("cum_bins_curve", [])
-    total_primary = float(novel_metrics.get(f"|{primary_key}|", 1))
-    if cum:
-        xs = [i for i, _, _ in cum]
-        ys = [v / total_primary for _, _, v in cum]
-        fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines+markers", name="explained"), row=2, col=2)
-        fig.update_xaxes(row=2, col=2, title="# bins")
-        fig.update_yaxes(row=2, col=2, title=f"Explained {title_primary}", tickformat=".0%")
+    # Lede and headline figures
+    lede = (f"<b>{ph.plural(len(bins), 'bin')} hold{'' if len(bins) != 1 else 's'} "
+            f"{ph.pct(in_bins)} of the assembly graph.</b> {ph.pct(frac['asm'])} was assembled but not binned")
+    lede += f", and {ph.pct(frac['none'])} is in neither the contigs nor the bins. " if frac["none"] >= 0.0005 else ". "
+    if pam is not None:
+        lede += f"PAM is {ph.score(pam)}" + (f", held back most by {limiting} at {ph.score(detail.get(limiting))}." if limiting else ".")
     else:
-        fig.add_trace(go.Scatter(x=[], y=[]), row=2, col=2)
+        lede += "PAM was not computed for this run."
+    tiles = ph.tiles([
+        ("PAM score", ph.score(pam), f"limited by {limiting}, {ph.score(detail.get(limiting))}" if limiting
+         else "not computed for this run" if pam is None else "0 to 1, higher is better"),
+        ("Graph in bins", ph.pct(in_bins), f"{ph.count(M[f'|{primary_key}∩B|'])} of {ph.count(total)} unitig hashes"),
+        ("Assembled, not binned", ph.pct(frac["asm"]), f"{ph.count(hashes['asm'])} unitig hashes"),
+        ("Pigeon loss", ph.score(M.get("pigeon_loss")),
+         "lower is better" + (f", led by {ph.loss_label(profile[0]['component']).lower()}" if profile else "")),
+    ])
 
-    # Metrics (AUC, PAM and its axes, Pigeon loss)
-    rows = [
-        f"|{title_primary}| (hashes)", "|A|", "|B| (union)",
-        f"{title_primary} in A (frac)", f"{title_primary} in B (frac)", "Unexplained (frac)",
-        "A only (frac)", "B only (frac)", "A not B (frac)",
-        "AUC (cum curve)", "PAM score", "PAM recovery", "PAM coherence", "PAM closure",
-        "Pigeon loss", "Loss score",
-    ]
+    # Recovery curve: the greedy order, also the row order of the bins table
+    curve = [(b, covered / total) for _, b, covered in M.get("cum_bins_curve", [])]
+    ys = [y for _, y in curve]
+    gains = [y - prev for y, prev in zip(ys, [0.0] + ys)]
+    half = next((i for i, y in enumerate(ys, 1) if y >= ys[-1] / 2), 0) if ys else 0
+    step = next(s for s in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000) if len(ys) / s <= 10)
+    chart = ph.line_chart(
+        list(range(1, len(ys) + 1)), ys, y_ticks=[0, 0.25, 0.5, 0.75, 1], y_fmt=lambda t: f"{t:.0%}",
+        x_ticks=[i for i in range(1, len(ys) + 1) if i % step == 0 or (i == 1 and step > 1)],
+        x_title="Bins added, largest new contribution first", area=True, end_label=ph.pct(ys[-1]),
+        ref=(in_contigs, f"In the contigs {ph.pct(in_contigs)}"), label="Share of the assembly graph explained as bins are added",
+        tips=[f"{ph.plural(i, 'bin')}: {ph.pct(y)}\n{label[b]} adds {ph.pct(g)}"
+              for i, ((b, y), g) in enumerate(zip(curve, gains), 1)])
+    curve_card = ph.card(
+        "Graph explained as bins are added", chart,
+        f"Each step adds the bin that explains the most graph not yet covered. A fast climb that flattens means a few bins "
+        f"carry the recovery; a long shallow climb means it is spread thin. Here the first {half} of {len(ys)} bins "
+        f"supply half of what the bins explain. The dashed line is the ceiling: what the contigs themselves hold")
 
-    def score(key: str) -> str:
-        return "n/a" if novel_metrics.get(key) is None else f"{novel_metrics[key]:.3f}"
-    vals = [
-        str(novel_metrics.get(f"|{primary_key}|", 0)),
-        str(novel_metrics.get("|A|", 0)),
-        str(novel_metrics.get("|B|", 0)),
-        f"{novel_metrics.get(f'frac_{primary_key}_in_A', 0.0):.3f}",
-        f"{novel_metrics.get(f'frac_{primary_key}_in_B', 0.0):.3f}",
-        f"{novel_metrics.get(f'frac_{primary_key}_only', 0.0):.3f}",
-        f"{novel_metrics.get(f'frac_{primary_key}_A_not_B', 0.0):.3f}",
-        f"{novel_metrics.get(f'frac_{primary_key}_B_not_A', 0.0):.3f}",
-        f"{novel_metrics.get(f'frac_{primary_key}_both', 0.0):.3f}",
-        f"{novel_metrics.get('auc_norm', 0.0):.3f}",
-        score("pam"), score("pam_recovery"), score("pam_coherence"), score("pam_closure"),
-        f"{novel_metrics.get('pigeon_loss', 0.0):.3f}",
-        f"{novel_metrics.get('pigeon_loss_score', 1.0):.3f}",
-    ]
-    fig.add_trace(go.Table(header=dict(values=["Metric", "Value"]),
-                           cells=dict(values=[rows, vals])), row=2, col=3)
+    split_rows = [[ph.named(name, what, swatch=key), ph.count(hashes[key]), ph.pct(frac[key])]
+                  for key, name, what in ph.PARTS]
+    split_card = ph.card(
+        "Where the graph went",
+        ph.Raw(ph.partition(frac, tall=True) + '<div style="height:16px"></div>'
+               + ph.table(["", "Hashes", "Share"], split_rows, num={1, 2})),
+        "Every unitig hash of the assembly graph, sorted by whether the contigs and the bins contain it")
 
-    # Sankey: primary -> {A only, A not B, B only, Unexplained}
-    counts = novel_metrics.get("counts", {})
-    s_labels  = [title_primary, "A only", "A not B", "B only", "Unexplained"]
-    s_sources = [0, 0, 0, 0]
-    s_targets = [1, 2, 3, 4]
-    s_values  = [
-        int(counts.get("A_only", 0)),
-        int(counts.get("A_not_B", 0)),
-        int(counts.get("B_only", 0)),
-        int(counts.get("unexplained", 0)),
-    ]
-    fig.add_trace(go.Sankey(
-        arrangement="snap",
-        node=dict(label=s_labels, pad=10, thickness=12),
-        link=dict(source=s_sources, target=s_targets, value=s_values)
-    ), row=3, col=1)
+    # Bins, in curve order, joined to PAM's per-bin rows by bin name
+    held = {b: len(sets[b] & graph) / total for b in bins}
+    most = max(held.values(), default=0.0) or 1.0
+    per_bin = {row["bin"]: row for row in detail.get("bins", [])}
+    has_pam = any(label[b] in per_bin for b, _ in curve)
+    headers = ["Order", "Bin", "Graph held", "", "New to the curve", "Running total"]
+    if has_pam:
+        headers += ["Size", "Contigs", "Depth coherence", "Composition coherence", "Closure", "Flags"]
+    rows = []
+    for i, ((b, y), gain) in enumerate(zip(curve[:top_bins], gains), 1):
+        cells = [i, label[b], ph.pct(held[b]), ph.meter(held[b] / most), ph.pct(gain), ph.pct(y)]
+        if has_pam:
+            r = per_bin.get(label[b], {})
+            flags = ph.Raw(" ".join(ph.tag(FLAGS.get(f, ph.words(f))) for f in (r.get("labels") or "").split(",") if f))
+            cells += [ph.bp(r.get("bp")), ph.count(r.get("contigs")), ph.score(r.get("depth_coherence")),
+                      ph.score(r.get("composition_coherence")), ph.score(r.get("closure")), flags]
+        rows.append(cells)
+    more = (f'<p class="sub" style="margin-top:12px">The first {top_bins} of {len(curve)} bins. '
+            f'<code>novel_metrics.json</code> holds the full order under <code>cum_bins_curve</code></p>'
+            if len(curve) > top_bins else "")
+    bins_card = ph.card(
+        "Bins", ph.Raw(ph.table(headers, rows, num={0, 2, 4, 5, 6, 7, 8, 9, 10}) + more),
+        "In the order the curve adds them. Graph held is the bin's own share of the graph; new to the curve is what it adds "
+        "beyond the bins above it, so a gap between the two means it overlaps them"
+        + (". Coherence and closure are PAM's per-bin scores, 0 to 1; a flag marks a bin below PAM's threshold" if has_pam else ""))
 
-    # Per-bin explained as % of primary
-    if top:
-        xs = [display_name(b) for b, _ in top]
-        ys = [v / total_primary for _, v in top]
-        fig.add_trace(go.Bar(x=xs, y=ys, showlegend=False,
-                             text=[f"{y*100:.1f}%" for y in ys],
-                             textposition="auto"), row=3, col=2)
-        fig.update_yaxes(row=3, col=2, tickformat=".0%", title=f"% of {title_primary} explained")
+    # Similarity between sketches
+    order = [primary_key, "assembly"] + sorted(bins, key=lambda b: -held[b])
+    J = {(a, b): jaccard(sets[a], sets[b]) for i, a in enumerate(order) for b in order[i + 1:]}
 
-    # Params table
-    p_rows = ["ksize", "scaled", "seed", "#bins", "RocksDB"]
-    p_vals = [
-        str(ksize), str(scaled), str(seed),
-        str(len([n for n in names if n not in (primary_key, "assembly")])),
-        "yes" if HAVE_ROCKS else "no",
-    ]
-    fig.add_trace(go.Table(header=dict(values=["Param", "Value"]),
-                           cells=dict(values=[p_rows, p_vals])), row=3, col=3)
+    def sim(a, b):
+        return 1.0 if a == b else J.get((a, b), J.get((b, a), 0.0))
+    shown = order[:2 + top_bins]
+    heat_card = ph.card(
+        "Shared sequence between sketches",
+        ph.heatmap([label[n] for n in shown], [[sim(a, b) for b in shown] for a in shown]),
+        "Darker means more shared sequence. The unitigs and the contigs should match almost fully, and each bin shares only "
+        "its own slice with them. Two bins should share nothing, so any tint between two bins marks sequence placed twice"
+        + (f". Shows the {top_bins} bins that hold the most graph" if len(bins) > top_bins else ""))
 
-    fig.update_layout(
-        height=1100, template="plotly_white",
-        font=dict(size=12),
-        margin=dict(l=60, r=20, t=60, b=60),
-        title=f"Post-hoc comparison of {title_primary}, assembly, and bins"
-    )
-    
-    # Generate HTML with plot summaries appended
-    html_content = fig.to_html(include_plotlyjs="cdn")
-    
-    # Load and convert markdown guide to HTML
-    guide_md_path = Path(__file__).parent / "pigeon_report_guide.md"
-    if guide_md_path.exists():
-        try:
-            import markdown
-            with open(guide_md_path, "r") as f:
-                md_content = f.read()
-            guide_html = markdown.markdown(md_content, extensions=['extra', 'nl2br'])
-            # Wrap in styled div
-            summary_html = f"""
-<div style="max-width: 1400px; margin: 40px auto; padding: 20px; font-family: Arial, sans-serif;">
-    <style>
-        .guide-content h1 {{ border-bottom: 2px solid #333; padding-bottom: 10px; }}
-        .guide-content h2 {{ color: #2c5aa0; margin-top: 20px; }}
-        .guide-content ul {{ line-height: 1.8; }}
-        .guide-content hr + h2 {{ margin-top: 30px; }}
-        .guide-content p {{ background-color: #f0f0f0; padding: 15px; border-left: 4px solid #2c5aa0; }}
-    </style>
-    <div class="guide-content">
-{guide_html}
-    </div>
-</div>
-"""
-        except ImportError:
-            # Fallback if markdown module not available
-            summary_html = f"<!-- Markdown conversion requires 'markdown' package. Install with: pip install markdown -->"
-    else:
-        summary_html = "<!-- Plot guide markdown file not found -->"
-    
-    # Insert summary before closing </body> tag
-    html_with_summary = html_content.replace("</body>", summary_html + "</body>")
-    
-    with open(outdir / "report.html", "w") as f:
-        f.write(html_with_summary)
+    coords = classical_mds(np.array([[1.0 - sim(a, b) for b in order] for a in order]))
+    pairs = sorted(((v, a, b) for (a, b), v in J.items() if a in held and b in held and v >= 0.001), reverse=True)[:5]
+    pairs_html = (ph.table(["Closest bin pairs", "", "Jaccard"], [[label[a], label[b], ph.score(v)] for v, a, b in pairs], num={2})
+                  if pairs else '<p class="sub">No two bins share sequence at this sketch resolution</p>')
+    map_card = ph.card(
+        "Sketch map",
+        ph.Raw(ph.scatter([(float(x), float(y), label[n], n in (primary_key, "assembly")) for n, (x, y) in zip(order, coords)],
+                          label_all=len(bins) <= 24) + '<div style="height:16px"></div>' + pairs_html),
+        "The same similarities flattened to two dimensions, so distance is approximate. Bins that sit together share sequence")
+
+    # Run details and definitions
+    ledger = detail.get("ledger", [])
+    ledger_card = ph.card(
+        "Recovery by contig length",
+        ph.table(["Contig length", "Contigs", "Assembled", "In bins", "", "Share"],
+                 [[e["band"], ph.count(e["contigs"]), ph.bp(e["bp"]), ph.bp(e["binned_bp"]),
+                   ph.meter(e["binned_bp"] / e["bp"] if e["bp"] else None),
+                   ph.pct(e["binned_bp"] / e["bp"]) if e["bp"] else ph.MISSING] for e in ledger], num={1, 2, 3, 5}),
+        "Where the unbinned sequence sits. Binners skip short contigs, so low recovery in the short bands is expected; "
+        "low recovery among long contigs is worth a look") if ledger else ""
+    facts = [("k-mer size", ksize), ("Sketch scaling", f"1 in {ph.count(scaled)} k-mers"), ("Seed", seed),
+             ("Bins", ph.count(len(bins))), ("Unitig hashes", ph.count(M[f"|{primary_key}|"])),
+             ("Contig hashes", ph.count(M["|A|"])), ("Bin hashes, union", ph.count(M["|B|"])),
+             ("Graph in the contigs", ph.pct(in_contigs)), ("Area under the recovery curve", ph.score(M.get("auc_norm"))),
+             ("Loss score, 1 − loss", ph.score(M.get("pigeon_loss_score"))), ("Hash database", "RocksDB" if HAVE_ROCKS else "not built")]
+    run_card = ph.card("Run details", ph.Raw("<dl>" + "".join(f"<dt>{ph.esc(k)}</dt><dd>{ph.esc(v)}</dd>" for k, v in facts) + "</dl>"),
+                       "Shares in this report are counted on sourmash sketch hashes, a fixed sample of every sequence's k-mers")
+    about_card = ph.card("How the scores are built", ph.Raw(
+        '<div class="prose wide">'
+        "<p><b>PAM, the Pigeon appraisal metric.</b> Recovery is the share of assembled bases placed in a bin. Coherence is a purity "
+        "proxy: for each bin, the weaker of depth coherence (the share of its bases whose depth fits one genome, allowing an 18% "
+        "within-genome spread plus sampling noise) and composition coherence (how much tighter its tetranucleotide profile is than "
+        "the whole assembly's). Closure is the share of each binned contig's graph links that stay inside its bin. One bin holding "
+        "everything scores near zero on coherence, and one contig per bin scores zero on closure wherever the graph has links. "
+        "PAM uses no marker genes or references, so read it next to CheckM2.</p>"
+        "<p><b>Pigeon loss.</b> A bounded 0 to 1 loss over graph-recovery shortfalls, used to steer iterative binning. Lower is better. "
+        "It measures recovery only, so a single bin holding the whole assembly would score well; PAM is the check on that.</p>"
+        "<p><b>A good result.</b> Most of the graph in bins, little in neither, a curve that climbs fast, a high PAM with no axis "
+        "lagging, and a low loss.</p>"
+        "<p>Full figures are in <code>novel_metrics.json</code> and <code>loss_profile.tsv</code>.</p></div>"))
+
+    body = "".join([
+        tiles,
+        ph.row("2fr 1fr", curve_card, split_card),
+        ph.row("5fr 7fr", pam_card(detail), loss_card(M)),
+        ph.row("1fr", bins_card),
+        ph.row("7fr 5fr", heat_card, map_card),
+        ph.row("7fr 5fr", ledger_card, run_card) if ledger else "",
+        ph.row("5fr 7fr", run_card, about_card) if not ledger else ph.row("1fr", about_card),
+    ])
+    (outdir / "report.html").write_text(ph.page(
+        sample_id or "Bin appraisal", "bin appraisal",
+        [f"k {ksize}", f"scaled {scaled}", f"seed {seed}", ph.plural(len(bins), "bin")], ph.Raw(lede), body))
 
 
 def write_loss_profile(outdir: Path, metrics: Dict):
@@ -652,7 +659,9 @@ def main():
     ap.add_argument("--skip-db", action="store_true",
                     help="don’t build RocksDB even if available")
     ap.add_argument("--top-bins", type=int, default=20,
-                    help="number of bins to show in plots")
+                    help="number of bins to show in the report's table and heatmap")
+    ap.add_argument("--sample-id", default="",
+                    help="sample name shown as the report title")
     ap.add_argument("--depth",
                     help="per-contig depth for PAM: jgi depths, samtools coverage, or contig<TAB>depth")
     ap.add_argument("--contig-paths",
@@ -790,8 +799,9 @@ def main():
     write_loss_profile(outdir, M)
 
     print("[report] building report.html")
-    make_report(outdir, [primary_key,"assembly"] + bin_names, sets, sizes,
-                args.ksize, args.scaled, args.seed, M, primary_key=primary_key, top_bins=args.top_bins)
+    make_report(outdir, [primary_key,"assembly"] + bin_names, sets,
+                args.ksize, args.scaled, args.seed, M, primary_key=primary_key, top_bins=args.top_bins,
+                sample_id=args.sample_id)
 
     print("\nDone.")
     print(f" - {outdir/'report.html'}")

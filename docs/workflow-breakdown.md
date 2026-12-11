@@ -230,7 +230,7 @@ The default route uses Flye, iterative binning with three binners, Pigeon candid
 | A12 | `CHECKM2_PARSE` — [Python/pandas parser](../bin/parse_checkm2.py) | CheckM2 report → bin-name/completeness CSV. |
 | A13 | `SINGLEM_PIPE_BINS` — [SingleM `pipe`](../modules/local/singlem/pipe/main.nf) | All selected bins + metapackage → genome OTU CSV; minimum ORF length 300. This branch does not wait for CheckM2 or filter bins by completeness. |
 | A14 | `SINGLEM_APPRAISE` — [SingleM `appraise`](../modules/local/singlem/appraise/main.nf) | Match reads and bins OTU tables by sample → compare recovered bins with read-level diversity → summary text, binned/unbinned OTU CSVs and SVG plot. Uses imperfect matching with sequence identity 0.95. No assembly OTU input is supplied; assembled/unaccounted outputs are optional and not enabled by default. |
-| A15 | `PIGEON` — [pigeon.py](../bin/pigeon.py), gfatools, sourmash, Python/Plotly | Assembly GFA + contigs + final bins → independent post-hoc comparison → sample-prefixed HTML and metrics JSON. Internals are below. |
+| A15 | `PIGEON` — [pigeon.py](../bin/pigeon.py), gfatools, sourmash, Python | Assembly GFA + contigs + final bins → independent post-hoc comparison → sample-prefixed HTML and metrics JSON. Internals are below. |
 | A16 | Nextflow metadata join and filter | Split bins individually; retain sample identity; join CheckM2 completeness by sample and bin name → keep only bins with known completeness ≥80% by default. No contamination threshold is applied here. |
 | A17 | `BAKTA_BAKTA` — [Bakta + bakta_plot](../modules/local/bakta/bakta/main.nf) | Retained bins + Bakta database → input checks, annotation, plots → EMBL/GenBank/GFF3, nucleotide/protein FASTAs, annotation/inference TSVs, JSON/text and PNG/SVG. Missing expected outputs can be replaced with empty placeholder files. |
 | A18 | `ASSEMBLY_MAGS_SUMMARY_REPORT` — [Python somatem_report.py wrapper](../modules/local/somatem_summary_report/main.nf) | Collect samplesheet, assembly info/logs, graph, coverage, binning/selection reports, CheckM2, SingleM/TaxBurst, Pigeon, appraisal, Bakta tables/JSON/PNG and software versions across samples → `assembly_mags_summary_report.html`. |
@@ -304,7 +304,7 @@ Source: [pigeon_iterate.py](../bin/pigeon_iterate.py). All these operations run 
 | I7b | Python → [pam.py](../bin/pam.py) | Optional graph recruitment, disabled by default (`pigeon_graph_recruit`): for each selected bin set, add unbinned contigs whose binned graph neighbours all sit in one bin and whose depth fits that bin, keeping the grown set only if PAM does not fall. Results are under `selection/graph_recruited/` and in `iterative_summary.json`. |
 | I8a | Python → DAS Tool with DIAMOND search engine | Default consensus path: decompress/normalize selected bins, create contig-to-bin tables, decompress assembly if necessary, invoke DAS Tool to write consensus bins, then materialize `final_bins` links. An empty set of assignments skips consensus. |
 | I8b | Python | If consensus is `none`, combine the selected binner outputs in `final_bins` with binner-derived filename prefixes. This is a combined collection, not deduplicated consensus. |
-| I9 | Python + optional Plotly | Write iterative summary JSON and HTML report, convergence information and command log. Nextflow emits both final bins and optional direct DAS Tool bins; the workflow chooses the latter under default consensus. |
+| I9 | Python | Write iterative summary JSON and HTML report, convergence information and command log. Nextflow emits both final bins and optional direct DAS Tool bins; the workflow chooses the latter under default consensus. |
 
 ```mermaid
 flowchart TD
@@ -338,12 +338,12 @@ flowchart TD
     I10 -->|none| I13["Python: combine selected bins"]
     I12 --> I14["Python: materialize final-bin links"]
     I13 --> I14
-    I14 --> I15["I9 Python + Plotly: summaries + report + command log"]
+    I14 --> I15["I9 Python: summaries + report + command log"]
 ```
 
 ### Inside each Pigeon analysis
 
-Both candidate scoring and final post-hoc analysis use [pigeon.py](../bin/pigeon.py). It sketches the assembly with sourmash `scripts singlesketch`; extracts graph unitigs with gfatools `asm -u` and, when needed, `gfa2fa`; sketches those unitigs; and sketches all bin FASTAs with sourmash `sketch dna`. Python loads MinHash sets, optionally stores union sets in RocksDB, calculates unitig recovery/overlap, cumulative bin coverage and adaptive Pigeon loss, computes PAM with [pam.py](../bin/pam.py) (recovery, depth and composition coherence, graph closure, with a length-band ledger and per-bin rows under `pam_detail`), and writes metrics JSON, loss-profile TSV and a Plotly HTML report. Configured sketch defaults are k=17, scaled=1000 and seed=42. Candidate calls disable RocksDB; the final pass permits it if installed. Nextflow publishes the final pass's prefixed HTML/JSON, not every internal file.
+Both candidate scoring and final post-hoc analysis use [pigeon.py](../bin/pigeon.py). It sketches the assembly with sourmash `scripts singlesketch`; extracts graph unitigs with gfatools `asm -u` and, when needed, `gfa2fa`; sketches those unitigs; and sketches all bin FASTAs with sourmash `sketch dna`. Python loads MinHash sets, optionally stores union sets in RocksDB, calculates unitig recovery/overlap, cumulative bin coverage and adaptive Pigeon loss, computes PAM with [pam.py](../bin/pam.py) (recovery, depth and composition coherence, graph closure, with a length-band ledger and per-bin rows under `pam_detail`), and writes metrics JSON, loss-profile TSV and a self-contained HTML report (inline SVG, built by [pigeon_html.py](../bin/pigeon_html.py), no network access needed to open it). Configured sketch defaults are k=17, scaled=1000 and seed=42. Candidate calls disable RocksDB; the final pass permits it if installed. Nextflow publishes the final pass's prefixed HTML/JSON, not every internal file.
 
 ```mermaid
 flowchart TD
@@ -359,7 +359,7 @@ flowchart TD
     P8 -->|no| P10["Python: recovery, overlap, PAM and loss metrics"]
     P9 --> P10
     P10 --> P11["Python: metrics JSON + loss-profile TSV"]
-    P10 --> P12["Python / Plotly: report HTML"]
+    P10 --> P12["Python: report HTML"]
 ```
 
 Each sample has a run manifest and final contig membership table under `binning/benchmark/<sample>/`. Flye publishes its compressed FASTA and GFA under `assembly/<sample>/`. Separate result directories hold the binning outputs, mapping, CheckM2, SingleM, Bakta and post-hoc Pigeon results. The benchmark guide lists the paths and parameter scope. [MAG binning benchmark](mag-binning-benchmark.md)

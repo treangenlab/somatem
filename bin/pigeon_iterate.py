@@ -27,7 +27,6 @@ selected bin at a matching depth are added before consensus.
 import argparse
 import csv
 import gzip
-import html
 import json
 import math
 import os
@@ -39,12 +38,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
-try:
-    import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
-except ImportError:  # graceful standalone fallback; Nextflow env includes plotly
-    go = None
-    make_subplots = None
+import pigeon_html as ph
 
 
 FASTA_SUFFIXES = (".fa", ".fna", ".fasta", ".fa.gz", ".fna.gz", ".fasta.gz")
@@ -811,173 +805,147 @@ def summarize_binner_convergence(records: List[Dict[str, Any]], binners: List[st
     return summary
 
 
-def _fmt(value: Any, digits: int = 4) -> str:
-    if value is None or value == "":
-        return ""
-    try:
-        return f"{float(value):.{digits}f}"
-    except (TypeError, ValueError):
-        return html.escape(str(value))
-
-
-def _html_table(headers: List[str], rows: List[List[Any]]) -> str:
-    head = "".join(f"<th>{html.escape(str(header))}</th>" for header in headers)
-    body = []
-    for row in rows:
-        body.append("<tr>" + "".join(f"<td>{html.escape(str(value))}</td>" for value in row) + "</tr>")
-    return f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(body)}</tbody></table>"
-
-
 def write_iterative_report(args: argparse.Namespace,
                            records: List[Dict[str, Any]],
                            summary: Dict[str, Any],
                            binner_convergence: Dict[str, Dict[str, Any]]):
     report_path = args.outdir / "iterative_report.html"
+    mode = str(args.selection_score_mode)
+    meta = [ph.plural(len(records), "candidate"), f"score {mode}", f"consensus {args.consensus_tool}", f"loss {PIGEON_LOSS_MODEL}"]
     if not records:
-        report_path.write_text("<html><body><h1>Pigeon Iterative Binning</h1><p>No candidate records were produced.</p></body></html>")
+        report_path.write_text(ph.page(args.sample_id, "iterative binning", meta, "No candidate bins were produced.", ""))
         return report_path
 
     ordered = sorted(records, key=lambda row: (row["binner"], _as_int(row["iteration"])))
     binners = sorted({row["binner"] for row in ordered})
-    fig = None
-    if make_subplots is not None and go is not None:
-        fig = make_subplots(
-            rows=2,
-            cols=2,
-            subplot_titles=(
-                "Optimization Score by Iteration",
-                "Pigeon Loss by Iteration",
-                "Graph Recovery by Iteration",
-                "Dominant Loss Component Counts",
-            ),
-        )
+    limit = _as_int(summary.get("max_iterations"), max(_as_int(row["iteration"]) for row in ordered))
 
-    selected_keys = {
-        (row["binner"], _as_int(row["iteration"]))
-        for row in ordered
-        if row.get("selected_bins_dir")
-    }
+    def split(t):
+        return ph.partition({"both": t.get("both_fraction"), "asm": t.get("assembly_only_fraction"),
+                             "bins": t.get("bin_only_fraction"), "none": t.get("unexplained_fraction")})
 
+    def led(t):
+        return ph.loss_label(t.get("pigeon_loss_dominant_component") or "unknown")
+
+    # The candidate each binner contributes, and the best of those
+    chosen = {}
+    for binner in binners:
+        pick = _as_int(binner_convergence.get(binner, {}).get("optimal_iteration"))
+        chosen[binner] = next((row for row in ordered if row["binner"] == binner and _as_int(row["iteration"]) == pick), None)
+    picked = [row for row in chosen.values() if row]
+    best = max(picked, key=lambda row: _as_float(row.get("score")), default=ordered[0])
+    converged = sum(1 for binner in binners if binner_convergence.get(binner, {}).get("converged"))
+    onward = (f"Each binner's selected candidate went to {args.consensus_tool} for consensus."
+              if args.consensus_tool == "dastool" else "Each binner's selected candidate was copied to the final bins.")
+    lede = ph.Raw(
+        f"<b>{ph.esc(best['binner'])} iteration {ph.esc(best['iteration'])} scored highest, at {ph.score(best.get('score'))}.</b> "
+        f"{converged} of {ph.plural(len(binners), 'binner')} stopped on {'their' if len(binners) != 1 else 'its'} own "
+        f"before the limit of {ph.plural(limit, 'iteration')}. {ph.esc(onward)}")
+    tiles = ph.tiles([
+        ("Best score", ph.score(best.get("score")), f"{best['binner']}, iteration {best['iteration']}"),
+        ("Graph in bins, best candidate", ph.pct(best.get("telemetry", {}).get("bin_explained_fraction")),
+         "share of the assembly graph its bins hold"),
+        ("Candidates scored", ph.count(len(records)), f"{ph.plural(len(binners), 'binner')}, up to {ph.plural(limit, 'iteration')} each"),
+        ("Binners converged", f"{converged} of {len(binners)}", "stopped on a score plateau or an exhausted residual"),
+    ])
+
+    # Score by iteration: one panel per binner on a shared axis, the selected candidate in the accent
+    scores = [_as_float(row.get("score")) for row in ordered]
+    y_ticks = ph.ticks(min(scores), max(scores))
+    last = max(_as_int(row["iteration"]) for row in ordered)
+    panels = []
     for binner in binners:
         rows = [row for row in ordered if row["binner"] == binner]
-        x = [_as_int(row["iteration"]) for row in rows]
-        score = [_as_float(row.get("score")) for row in rows]
-        loss = [_as_float(row.get("telemetry", {}).get("pigeon_loss")) for row in rows]
-        pam = [row.get("telemetry", {}).get("pam") for row in rows]
-        recovery = [_as_float(row.get("telemetry", {}).get("bin_explained_fraction")) for row in rows]
-        selected_x = [_as_int(row["iteration"]) for row in rows if (row["binner"], _as_int(row["iteration"])) in selected_keys]
-        selected_score = [_as_float(row.get("score")) for row in rows if (row["binner"], _as_int(row["iteration"])) in selected_keys]
+        xs = [_as_int(row["iteration"]) for row in rows]
+        pick = rows.index(chosen[binner]) if chosen[binner] in rows else None
+        tips = [f"Iteration {x}: {ph.score(row.get('score'))}\nPAM {ph.score(row['telemetry'].get('pam'))} · "
+                f"loss {ph.score(row['telemetry'].get('pigeon_loss'))} · {ph.words(row.get('gain_state'))}"
+                for x, row in zip(xs, rows)]
+        chart = ph.line_chart(xs, [_as_float(row.get("score")) for row in rows], y_ticks=y_ticks, y_fmt=lambda t: f"{t:.2f}",
+                              x_ticks=range(1, last + 1), x_range=(1, last), x_title="Iteration", tips=tips, width=360, height=220, quiet=True, lead=pick,
+                              lead_label=ph.score(rows[pick].get("score")) if pick is not None else "",
+                              label=f"{binner} selection score by iteration")
+        status = ph.words(binner_convergence.get(binner, {}).get("status") or "no bins")
+        panels.append(f'<div class="panel"><h3>{ph.esc(binner)}</h3><p>{ph.esc(status)}</p>{chart}</div>')
+    score_card = ph.card(
+        "Selection score by iteration", ph.Raw(f'<div class="panels">{"".join(panels)}</div>'),
+        f"Each iteration reruns a binner with a new seed and scores its bins against the assembly graph (score mode: {mode}, "
+        f"0 to 1, higher is better). The highlighted point is the candidate that binner contributes. The panels share their "
+        f"axes, so heights compare across binners")
 
-        if fig is not None:
-            fig.add_trace(go.Scatter(x=x, y=score, mode="lines+markers", name=f"{binner} score"), row=1, col=1)
-            if selected_x:
-                fig.add_trace(go.Scatter(x=selected_x, y=selected_score, mode="markers", marker=dict(size=13, symbol="star"), name=f"{binner} selected"), row=1, col=1)
-            fig.add_trace(go.Scatter(x=x, y=loss, mode="lines+markers", name=f"{binner} loss"), row=1, col=2)
-            fig.add_trace(go.Scatter(x=x, y=recovery, mode="lines+markers", name=f"{binner} bin recovery"), row=2, col=1)
-            fig.add_trace(go.Scatter(x=x, y=pam, mode="lines+markers", name=f"{binner} PAM", line=dict(dash="dot")), row=2, col=1)
-
-    component_counts: Dict[str, int] = {}
-    for row in ordered:
-        component = row.get("telemetry", {}).get("pigeon_loss_dominant_component") or "unknown"
-        component_counts[component] = component_counts.get(component, 0) + 1
-    if fig is not None:
-        fig.add_trace(
-            go.Bar(x=list(component_counts.keys()), y=list(component_counts.values()), name="dominant component"),
-            row=2,
-            col=2,
-        )
-
-        fig.update_xaxes(title_text="Iteration", row=1, col=1)
-        fig.update_xaxes(title_text="Iteration", row=1, col=2)
-        fig.update_xaxes(title_text="Iteration", row=2, col=1)
-        fig.update_yaxes(title_text="Score", row=1, col=1)
-        fig.update_yaxes(title_text="Loss", row=1, col=2)
-        fig.update_yaxes(title_text="Fraction / score", row=2, col=1)
-        fig.update_yaxes(title_text="Candidate count", row=2, col=2)
-        fig.update_layout(template="plotly_white", height=850, title=f"Pigeon Iterative Binning Report: {args.sample_id}")
-
-    selected_rows = []
-    for binner in binners:
+    def selected_row(binner):
+        row = chosen[binner]
+        t = row.get("telemetry", {}) if row else {}
         info = binner_convergence.get(binner, {})
-        best = next(
-            (row for row in ordered if row["binner"] == binner and _as_int(row["iteration"]) == _as_int(info.get("optimal_iteration"))),
-            None,
-        )
-        telemetry = best.get("telemetry", {}) if best else {}
-        selected_rows.append([
-            binner,
-            info.get("optimal_iteration", ""),
-            _fmt(info.get("optimal_score")),
-            _fmt(telemetry.get("pigeon_loss")),
-            _fmt(telemetry.get("pam")),
-            _fmt(telemetry.get("pam_recovery")),
-            _fmt(telemetry.get("pam_coherence")),
-            _fmt(telemetry.get("pam_closure")),
-            _fmt(telemetry.get("bin_explained_fraction")),
-            telemetry.get("pigeon_loss_dominant_component", ""),
-            info.get("status", ""),
-        ])
+        return [binner, info.get("optimal_iteration") or ph.MISSING, ph.score(info.get("optimal_score")), ph.score(t.get("pigeon_loss")),
+                ph.score(t.get("pam")), ph.score(t.get("pam_recovery")), ph.score(t.get("pam_coherence")), ph.score(t.get("pam_closure")),
+                ph.pct(t.get("bin_explained_fraction")) if row else ph.MISSING, split(t) if row else "",
+                led(t) if row else "", ph.words(info.get("status"))]
+    selected_card = ph.card(
+        "Selected candidate per binner",
+        ph.Raw(ph.table(["Binner", "Iteration", "Score", "Pigeon loss", "PAM", "PAM recovery", "PAM coherence", "PAM closure",
+                         "Graph in bins", "Graph split", "Largest shortfall", "Stopped on"],
+                        [selected_row(binner) for binner in binners], num=range(1, 9),
+                        lead={i for i, binner in enumerate(binners) if chosen[binner] is best}) + ph.partition_legend()),
+        "The highest-scoring iteration of each binner; the marked row is the best overall. PAM is the harmonic mean of recovery, "
+        "coherence and closure, so its lowest axis shows what to improve. Graph split shows where the assembly graph's sequence went")
 
     candidate_rows = []
     for row in ordered:
-        telemetry = row.get("telemetry", {})
+        t = row.get("telemetry", {})
+        delta = row.get("delta_score")
         candidate_rows.append([
-            row.get("binner", ""),
-            row.get("iteration", ""),
-            row.get("seed", ""),
-            _fmt(row.get("score")),
-            _fmt(row.get("delta_score")),
-            _fmt(telemetry.get("pigeon_loss")),
-            _fmt(telemetry.get("pam")),
-            _fmt(telemetry.get("bin_explained_fraction")),
-            telemetry.get("pigeon_loss_dominant_component", ""),
-            row.get("gain_state", ""),
-            row.get("stop_reason", ""),
-        ])
+            row.get("binner", ""), row.get("iteration", ""), row.get("seed", ""), ph.score(row.get("score")),
+            ph.MISSING if delta in (None, "") else f"{_as_float(delta):+.3f}", ph.score(t.get("pigeon_loss")), ph.score(t.get("pam")),
+            ph.pct(t.get("bin_explained_fraction")), split(t), led(t), ph.words(row.get("gain_state")),
+            ph.words(row.get("stop_reason")), ph.tag("selected", lead=True) if row in picked else ""])
+    candidates_card = ph.card(
+        "All candidates",
+        ph.table(["Binner", "Iteration", "Seed", "Score", "Change vs best", "Pigeon loss", "PAM", "Graph in bins", "Graph split",
+                  "Largest shortfall", "Gain", "Stop reason", ""], candidate_rows, num=range(1, 8),
+                 lead={i for i, row in enumerate(ordered) if row in picked}),
+        "Change vs best compares a candidate with that binner's best score so far. A binner stops once it fails to improve "
+        "for the set number of iterations")
 
-    css = """
-    body { font-family: Arial, sans-serif; margin: 28px; color: #222; }
-    h1, h2 { color: #1f2933; }
-    .summary { display: flex; flex-wrap: wrap; gap: 12px; margin: 18px 0; }
-    .metric { border: 1px solid #d5dce3; border-radius: 6px; padding: 10px 14px; background: #f8fafc; min-width: 150px; }
-    .metric strong { display: block; font-size: 18px; margin-top: 4px; }
-    table { border-collapse: collapse; width: 100%; margin: 14px 0 28px; font-size: 13px; }
-    th, td { border: 1px solid #d7dde4; padding: 6px 8px; text-align: left; }
-    th { background: #eef3f8; }
-    code { background: #eef3f8; padding: 1px 4px; border-radius: 4px; }
-    """
-    html_doc = f"""<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>Pigeon Iterative Binning Report - {html.escape(args.sample_id)}</title>
-<style>{css}</style>
-</head>
-<body>
-<h1>Pigeon Iterative Binning Report: {html.escape(args.sample_id)}</h1>
-<div class="summary">
-  <div class="metric">Candidates<strong>{len(records)}</strong></div>
-  <div class="metric">Binners<strong>{len(binners)}</strong></div>
-  <div class="metric">Score mode<strong>{html.escape(str(args.selection_score_mode))}</strong></div>
-  <div class="metric">Loss model<strong>{html.escape(PIGEON_LOSS_MODEL)}</strong></div>
-  <div class="metric">Consensus<strong>{html.escape(str(args.consensus_tool))}</strong></div>
-</div>
-<p>This report shows how Pigeon selected candidate bins across binners and seed iterations. Higher optimization score is better; lower Pigeon loss is better. Star markers indicate the candidate selected for each binner before consensus.</p>
-{fig.to_html(full_html=False, include_plotlyjs='cdn') if fig is not None else '<p><strong>Plotly is not available;</strong> graphical panels were skipped, but tables below contain the full trajectory.</p>'}
-<h2>Selected Candidates</h2>
-{_html_table(['Binner', 'Selected iteration', 'Score', 'Pigeon loss', 'PAM', 'PAM recovery', 'PAM coherence', 'PAM closure', 'Bin recovery', 'Dominant loss component', 'Stop reason'], selected_rows)}
-<h2>All Candidate Iterations</h2>
-{_html_table(['Binner', 'Iteration', 'Seed', 'Score', 'Delta score', 'Pigeon loss', 'PAM', 'Bin recovery', 'Dominant loss component', 'Gain state', 'Stop reason'], candidate_rows)}
-<h2>Output Files</h2>
-<ul>
-  <li><code>selection/selection_trajectory.tsv</code>: machine-readable trajectory behind this plot.</li>
-  <li><code>selection/selected_iterations.tsv</code>: selected candidate per binner.</li>
-  <li><code>iterative_summary.json</code>: summary metadata and selected output locations.</li>
-</ul>
-</body>
-</html>
-"""
-    report_path.write_text(html_doc)
+    # What the loss pointed at, across every candidate
+    tally: Dict[str, int] = {}
+    for row in ordered:
+        key = row.get("telemetry", {}).get("pigeon_loss_dominant_component") or "unknown"
+        tally[key] = tally.get(key, 0) + 1
+    ranked = sorted(tally.items(), key=lambda item: -item[1])
+    shortfall_card = ph.card(
+        "What held candidates back",
+        ph.table(["Largest shortfall", "", "Candidates"],
+                 [[ph.named(*ph.LOSS_LABELS.get(key, (ph.words(key), ""))), ph.meter(n / ranked[0][1], n == ranked[0][1]), ph.count(n)]
+                  for key, n in ranked], num={2}, lead={i for i, (_, n) in enumerate(ranked) if n == ranked[0][1]}),
+        "The Pigeon loss names one leading shortfall per candidate. A shortfall that leads most candidates is a property of the "
+        "assembly or the binners, not of one seed")
+
+    recruited = summary.get("graph_recruitment") or {}
+    recruit_card = ph.card(
+        "Graph recruitment",
+        ph.table(["Binner", "Contigs added", "Bases", "PAM before", "PAM after", ""],
+                 [[binner, ph.count(r.get("contigs", 0)), ph.bp(r.get("bp", 0)), ph.score(r.get("pam_before")),
+                   ph.score(r.get("pam_after")), ph.tag("kept" if r.get("accepted") else "not kept", lead=bool(r.get("accepted")))]
+                  for binner, r in recruited.items()], num={1, 2, 3, 4}),
+        "Unbinned contigs the graph attaches to exactly one selected bin at a matching depth. They are kept only when PAM does not fall"
+    ) if recruited else ""
+    files_card = ph.card("Output files", ph.Raw(
+        '<ul class="files">'
+        "<li><code>selection/selection_trajectory.tsv</code> every candidate and its scores, the data behind this page</li>"
+        "<li><code>selection/selected_iterations.tsv</code> the selected candidate per binner</li>"
+        "<li><code>iterative_summary.json</code> settings, convergence and output locations</li>"
+        "<li><code>candidates/&lt;binner&gt;/iter_NN/</code> each candidate's bins and full Pigeon metrics</li></ul>"))
+
+    body = "".join([
+        tiles,
+        ph.row("1fr", score_card),
+        ph.row("1fr", selected_card),
+        ph.row("1fr", candidates_card),
+        ph.row("1fr 1fr", shortfall_card, recruit_card if recruited else files_card),
+        ph.row("1fr", files_card) if recruited else "",
+    ])
+    report_path.write_text(ph.page(args.sample_id, "iterative binning", [ph.plural(len(binners), "binner")] + meta, lede, body))
     return report_path
 
 
