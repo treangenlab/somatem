@@ -28,6 +28,10 @@ input:
       type: file
       description: Assembly contigs in FASTA format
       pattern: "*.{fa,fasta,fna}"
+  - info:
+      type: file
+      description: Flye assembly_info.txt, giving each contig's depth and graph path for PAM
+      pattern: "*.txt"
   - bins:
       type: file
       description: Metagenomic bin files from tools like semibin2

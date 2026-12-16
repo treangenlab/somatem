@@ -93,10 +93,12 @@ workflow ISOLATE_ANALYSIS {
     }
 
     def flye_mode = (params.autocycler_flye_mode ?: params.flye_mode ?: 'nano-hq').replaceFirst(/^--/, '')
-    def read_type = params.autocycler_read_type ?: [
+    // --flye_mode defaults to an ONT preset, so a PacBio run that leaves it there means HiFi.
+    def pacbio_default = params.sequencing_technology == 'pacbio' && !params.autocycler_flye_mode && !flye_mode.startsWith('pacbio')
+    def read_type = params.autocycler_read_type ?: (pacbio_default ? 'pacbio_hifi' : [
         'nano-hq': 'ont_r10', 'nano-raw': 'ont_r9', 'nano-corr': 'ont_r9',
         'pacbio-hifi': 'pacbio_hifi', 'pacbio-raw': 'pacbio_clr', 'pacbio-corr': 'pacbio_clr'
-    ][flye_mode]
+    ][flye_mode])
     if (!(read_type in ['ont_r10', 'ont_r9', 'pacbio_hifi', 'pacbio_clr'])) {
         error('--autocycler_read_type must be ont_r10, ont_r9, pacbio_hifi, or pacbio_clr.')
     }
@@ -203,13 +205,17 @@ workflow ISOLATE_ANALYSIS {
         : (params.run_pypolca == null ? true : params.run_pypolca.toString().toBoolean()))
 
     if (hybrid_assembly) {
-        ch_short_reads = ch_isolate_input.map { meta, long_reads, short_reads_1, short_reads_2, genome_size, species ->
-            if (!short_reads_1 || !short_reads_2) {
-                log.warn "Paired short reads are missing for sample '${meta.id}'; retaining the validated long-read assembly."
-                return null
+        ch_short_reads = ch_isolate_input
+            .filter { meta, long_reads, short_reads_1, short_reads_2, genome_size, species ->
+                def paired = short_reads_1 && short_reads_2
+                if (!paired) {
+                    log.warn "Paired short reads are missing for sample '${meta.id}'; retaining the validated long-read assembly."
+                }
+                return paired
             }
-            tuple(meta.id, meta, short_reads_1, short_reads_2, genome_size ?: '', species ?: '')
-        }
+            .map { meta, long_reads, short_reads_1, short_reads_2, genome_size, species ->
+                tuple(meta.id, meta, short_reads_1, short_reads_2, genome_size ?: '', species ?: '')
+            }
 
         ch_autocycler_with_short_reads = AUTOCYCLER_CONSENSUS.out.assembly
             .map { meta, assembly -> tuple(meta.id, meta, assembly) }

@@ -308,6 +308,8 @@ params.test_missing_shortreads = false
              ["--autocycler_assemblers", "flye,myloasm,metamdbg", "--autocycler_read_type", "pacbio_hifi"], None),
             ("legacy_corrected", ["flye", "canu"], "ont_r9",
              ["--autocycler_assemblers", "flye,canu", "--flye_mode", "nano-corr"], None),
+            ("pacbio_default", ["flye", "hifiasm"], "pacbio_hifi",
+             ["--autocycler_assemblers", "flye,hifiasm", "--sequencing_technology", "pacbio"], None),
             ("unknown", [], "ont_r10", ["--autocycler_assemblers", "flye,typo"], "comma-separated selection"),
             ("empty", [], "ont_r10", ["--autocycler_assemblers", " , "], "comma-separated selection"),
             ("bad_read_type", [], "ont_r10", ["--autocycler_read_type", "typo"], "must be ont_r10"),

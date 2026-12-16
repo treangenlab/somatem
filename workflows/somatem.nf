@@ -9,7 +9,7 @@ include { DOWNLOAD_DBS } from '../subworkflows/local/download_databases.nf'
 include { PREPROCESSING } from '../subworkflows/local/pre-processing.nf'
 include { TAXONOMIC_PROFILING } from '../subworkflows/local/taxonomic-profiling.nf'
 include { GENOME_DYNAMICS } from '../subworkflows/local/genome-dynamics.nf'
-include { ASSEMBLY_MAGS } from '../subworkflows/local/assembly_mags.nf'
+include { ASSEMBLY_MAGS; resolveMagBinningMode } from '../subworkflows/local/assembly_mags.nf'
 include { ISOLATE_ANALYSIS } from '../subworkflows/local/isolate_analysis.nf'
 include { SEQSCREEN_DSL2 } from '../subworkflows/local/seqscreen.nf'
 
@@ -25,9 +25,13 @@ workflow SOMATEM {
     ch_samplesheet // channel: samplesheet read in from --input
     main:
 
+    // Validate the strategy before scheduling downloads or preprocessing.
+    binning_mode = params.analysis_type == 'assembly'
+        ? resolveMagBinningMode(params.mag_binning_mode, params.mag_iterative_binning_enabled)
+        : null
     ch_versions = channel.empty()
     ch_key_outputs = channel.empty()
-    ch_deacon_index = channel.empty()
+    ch_host_index = channel.empty()
     ch_lemur_db = channel.empty()
     ch_checkm2_db = channel.empty()
     ch_bakta_db = channel.empty()
@@ -41,7 +45,7 @@ workflow SOMATEM {
     if (params.analysis_type != "seqscreen") {
         DOWNLOAD_DBS(params.analysis_type, params.deacon_index,
                 params.lemur_db_zenodo_id, params.checkm2_db_zenodo_id)
-        ch_deacon_index = DOWNLOAD_DBS.out.ch_deacon_index
+        ch_host_index = DOWNLOAD_DBS.out.ch_host_index
         ch_lemur_db = DOWNLOAD_DBS.out.ch_lemur_db
         ch_checkm2_db = DOWNLOAD_DBS.out.ch_checkm2_db
         ch_bakta_db = DOWNLOAD_DBS.out.ch_bakta_db
@@ -58,7 +62,7 @@ workflow SOMATEM {
         ch_clean_reads = ch_samplesheet
         ch_summary_reports = channel.empty()
     } else {
-        PREPROCESSING(ch_samplesheet, ch_deacon_index, contam_ref)
+        PREPROCESSING(ch_samplesheet, ch_host_index, contam_ref)
         ch_versions = ch_versions.mix(PREPROCESSING.out.versions)
         ch_clean_reads = PREPROCESSING.out.clean_reads
         ch_summary_reports = PREPROCESSING.out.summary_report
@@ -87,7 +91,8 @@ workflow SOMATEM {
         ASSEMBLY_MAGS(ch_clean_reads, 
                 ch_checkm2_db,
                 ch_bakta_db,
-                ch_singlem_db
+                ch_singlem_db,
+                binning_mode
         )
         ch_versions = ch_versions.mix(ASSEMBLY_MAGS.out.versions)
         ch_summary_reports = ch_summary_reports.mix(ASSEMBLY_MAGS.out.summary_report)
@@ -173,7 +178,7 @@ workflow SOMATEM {
     
     // separate key emits for publishing convenience
     mapping       = params.analysis_type == "assembly" ? ASSEMBLY_MAGS.out.bam_sorted : channel.empty()  // channel: [ val(meta), path(*.bam) ]
-    bin_tables    = params.analysis_type == "assembly" ? ASSEMBLY_MAGS.out.bins_csv.mix(ASSEMBLY_MAGS.out.bins_tsv, ASSEMBLY_MAGS.out.iterative_manifest, ASSEMBLY_MAGS.out.iterative_selected, ASSEMBLY_MAGS.out.iterative_trajectory, ASSEMBLY_MAGS.out.iterative_summary, ASSEMBLY_MAGS.out.iterative_command_log) : channel.empty() // channel: [ path(*.csv) | path(*.tsv) ]
+    bin_tables    = params.analysis_type == "assembly" ? ASSEMBLY_MAGS.out.bins_csv.mix(ASSEMBLY_MAGS.out.bins_tsv, ASSEMBLY_MAGS.out.binning_manifest, ASSEMBLY_MAGS.out.final_contigs, ASSEMBLY_MAGS.out.iterative_manifest, ASSEMBLY_MAGS.out.iterative_selected, ASSEMBLY_MAGS.out.iterative_trajectory, ASSEMBLY_MAGS.out.iterative_summary, ASSEMBLY_MAGS.out.iterative_command_log) : channel.empty() // channel: [ path(*.csv) | path(*.tsv) ]
     bin_fasta     = params.analysis_type == "assembly" ? ASSEMBLY_MAGS.out.bins : channel.empty() // channel: [ path(*.fa.gz) ]
 }
 

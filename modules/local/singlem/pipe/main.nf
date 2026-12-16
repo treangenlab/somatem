@@ -29,16 +29,13 @@ process SINGLEM_PIPE {
     
     // Handle different input types
     def input_args = ""
-    if (meta.single_end) {
+    if (sample_type == 'genome') {
+        input_args = "--genome-fasta-files ${reads instanceof Collection ? reads.join(' ') : reads}"
+    } else if (meta.single_end) {
         input_args = "--sequences ${reads}"
     } else {
         def (forward, reverse) = reads
         input_args = "--forward ${forward} --reverse ${reverse}"
-    }
-    
-    // Handle genome input
-    if (sample_type == 'genome') {
-        input_args = "--genome-fasta-files ${reads.join(' ')}"
     }
     
     // Handle SRA input

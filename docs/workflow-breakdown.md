@@ -8,7 +8,7 @@ In the Mermaid diagrams, arrows show data or control dependencies rather than a 
 
 | Command | Nextflow route | Shared preprocessing | Main tools |
 |---|---|---|---|
-| [`pre_processing`](#preprocessing) | `PREPROCESSING` | This is the preprocessing route | NanoPlot, optional Deacon, Chopper |
+| [`pre_processing`](#preprocessing) | `PREPROCESSING` | This is the preprocessing route | NanoPlot, optional Deacon or Hostile, Chopper |
 | [`16S`](#16s-profiling) | `TAXONOMIC_PROFILING`, 16S branch | Yes | Emu, Taxburst |
 | [`taxonomic_profiling`](#metagenomic-taxonomic-profiling) | `TAXONOMIC_PROFILING`, metagenomic branch | Yes | Sylph, LEMUR/MAGNET, Kraken2, or SingleM |
 | [`assembly_mags`](#assembly-and-mag-recovery) | `ASSEMBLY_MAGS` | Yes | Flye, AGB, minimap2, samtools, binning tools, Pigeon, CheckM2, SingleM, Bakta |
@@ -48,7 +48,7 @@ flowchart TD
     ID --> IA["Isolate analysis — Autocycler consensus and downstream tools"]
     Q -->|SeqScreen| SQ["Check existing database; SeqScreen DSL2 — Nextflow and SeqScreen modules"]
     Q -->|other analyses| D["Prepare required databases — DOWNLOAD_DBS"]
-    D --> P["Shared preprocessing — NanoPlot / optional Deacon / Chopper"]
+    D --> P["Shared preprocessing — NanoPlot / optional Deacon or Hostile / Chopper"]
     P --> T{"Dispatch — Nextflow"}
     T -->|preprocessing only| R["Workflow reports — Python somatem_report.py"]
     T -->|16S or metagenomic| TAX["Taxonomic profiling — selected profiling tools"]
@@ -66,26 +66,26 @@ Database acquisition and independent read tasks can overlap; the overview groups
 
 ## Preprocessing
 
-Entry: `somatem pre_processing` selects `analysis_type=pre-processing`. This runs the shared `PREPROCESSING` subworkflow and stops before any downstream analysis. Defaults are metagenomic data, `sample_environment=human_gut`, minimum quality 10, and minimum length 250; therefore host depletion is enabled with the default settings. `run_deacon` is computed from a human/mouse environment and non-16S data. Sources: [CLI](../bin/somatem), [orchestrator](../workflows/somatem.nf), [preprocessing](../subworkflows/local/pre-processing.nf), [defaults](../nextflow.config), [module arguments](../conf/modules.config).
+Entry: `somatem pre_processing` selects `analysis_type=pre-processing`. This runs the shared `PREPROCESSING` subworkflow and stops before any downstream analysis. Defaults are metagenomic data, `sample_environment=human_gut`, minimum quality 10, and minimum length 250; therefore host depletion is enabled with the default settings. `run_deacon` is computed from a human/mouse environment and non-16S data. Supplying `--hostile_reference` selects Hostile for any sample environment and bypasses Deacon. Sources: [CLI](../bin/somatem), [orchestrator](../workflows/somatem.nf), [preprocessing](../subworkflows/local/pre-processing.nf), [defaults](../nextflow.config), [module arguments](../conf/modules.config).
 
 | Step | Tool / implementation | Behavior and result |
 |---|---|---|
 | 1 | Nextflow initialization | Validate/parse the samplesheet into metadata/read tuples; enter `PREPROCESSING`. |
-| 2, optional | Nextflow path lookup; **Deacon** (`DEACON_FETCH`) | When host depletion is enabled, reuse an existing supplied index path or fetch the human/mouse minimizer index. |
+| 2, optional | Nextflow, **minimap2** or **Deacon** | For Hostile, build one minimap2 index from the host FASTA or reuse a supplied `.mmi`. For Deacon, reuse a supplied index or fetch the human/mouse index. |
 | 3, independent QC branch | **NanoPlot** (`RawNanoPlot`) | Read the original input and produce HTML, text statistics, logs, and optional PNGs. This does not gate the filtering branch. |
-| 4, optional | **Deacon** (`DEACON_FILTER`) | Deplete reads matching the host index; output compressed clean FASTQ and a JSON summary. Otherwise pass original reads onward. |
-| 5 | **zcat → Chopper → gzip** (`CHOPPER`) | Decompress, filter by configured quality/minimum length, and recompress to `<sample>.fastq.gz`. The orchestrator supplies an empty contaminant reference, so Chopper's additional reference-based removal is inactive. |
+| 4, optional | **Deacon** (`DEACON_FILTER`) or **Hostile** (`HOSTILE_CLEAN`) | Deplete reads matching the host index and output compressed clean FASTQ and a JSON summary. Otherwise pass original reads onward. |
+| 5 | **gzip -dc → Chopper → gzip** (`CHOPPER`) | Decompress, filter by configured quality/minimum length, and recompress to `<sample>.fastq.gz`. The orchestrator supplies an empty contaminant reference, so Chopper's additional reference-based removal is inactive. |
 | 6 | **NanoPlot** (`FinalNanoPlot`) | Generate post-filtering QC. Configuration adds a two-second shell delay, one concurrent final-QC task, and scratch execution. |
-| 7 | **Python**, `somatem_report.py` (`PREPROCESSING_SUMMARY_REPORT`) | Collect raw/final NanoStats, filtered FASTQ, optional Deacon outputs, software versions, and the original samplesheet into `pre_processing_summary_report.html`. |
+| 7 | **Python**, `somatem_report.py` (`PREPROCESSING_SUMMARY_REPORT`) | Collect raw/final NanoStats, filtered FASTQ, optional host-removal outputs, software versions, and the original samplesheet into `pre_processing_summary_report.html`. |
 | 8 | Nextflow/nf-core version collation | Emit clean reads, the summary, and versions; the top-level pipeline writes `pipeline_info/somatem_software_versions.yml` and completion records. |
 
 ```mermaid
 flowchart TD
     P0["Input / initialization — Nextflow + nf-schema"] --> P1["Raw QC — NanoPlot"]
     P0 --> P2{"Host depletion enabled? — Nextflow"}
-    P2 -->|yes| P3["Reuse index or fetch — Nextflow / Deacon"]
-    P3 --> P4["Host depletion — Deacon filter"]
-    P2 -->|no| P5["Quality / length filter — zcat → Chopper → gzip"]
+    P2 -->|yes| P3["Prepare or reuse the selected host index"]
+    P3 --> P4["Host depletion — Deacon or Hostile"]
+    P2 -->|no| P5["Quality / length filter — gzip -dc → Chopper → gzip"]
     P4 --> P5
     P5 --> P6["Final QC — sleep + NanoPlot"]
     P1 --> P7["Collect inputs — Nextflow"]
@@ -108,7 +108,7 @@ Entry: `somatem 16S` sets `data_type=16S` and `analysis_type=taxonomic-profiling
 | 1 | Nextflow initialization | Resolve the 16S samplesheet and read tuples. |
 | 2 | **OSF client** (`EMU_DOWNLOAD_DB`), shell `mkdir`/`mv` (`EMU_STAGE_DB`) | Obtain `species_taxid.fasta` and `taxonomy.tsv` using the configured persistent database directory, then stage an `emu_db` directory. |
 | 3 | **NanoPlot** (`RawNanoPlot`) | Original-read QC, independent of read filtering. |
-| 4 | **zcat → Chopper → gzip** | Quality/length-filter reads. An explicitly enabled Deacon branch is inherited from shared preprocessing; it is disabled by the 16S defaults. |
+| 4 | **gzip -dc → Chopper → gzip** | Quality/length-filter reads. Shared preprocessing supports explicit host removal with Deacon or a Hostile reference. The 16S defaults skip host removal. |
 | 5 | **NanoPlot** (`FinalNanoPlot`) and **Python** `somatem_report.py` | Final QC and the common preprocessing summary; profiling can begin when filtered reads are ready. |
 | 6 | **Emu** (`EMU_ABUNDANCE`) | Run abundance estimation on clean reads with `params.emu_db`. Emit abundance TSV; optional assignment TSV, SAM, and unclassified FASTA outputs depend on configured Emu flags. Defaults keep counts/read assignments and request unclassified outputs, while `keep_files` is false. |
 | 7 | **Python**, `taxburst_prep.py` (`TAXBURST_CONVERT`) | Convert Emu abundance into Krona-format TSV. Skip Emu unmapped/unclassified tax-ID rows, normalize missing taxonomy ranks, and adjust the duplicated Actinobacteria class label. |
@@ -119,8 +119,8 @@ Entry: `somatem 16S` sets `data_type=16S` and `analysis_type=taxonomic-profiling
 ```mermaid
 flowchart TD
     S0["Input / initialization — Nextflow + nf-schema"] --> S1["Raw QC — NanoPlot"]
-    S0 --> S2["Quality / length filter — zcat → Chopper → gzip"]
-    S0 -. explicit run_deacon override .-> SD["Reuse/fetch index; deplete host — Nextflow + Deacon"]
+    S0 --> S2["Quality / length filter — gzip -dc → Chopper → gzip"]
+    S0 -. explicit host removal .-> SD["Prepare index and deplete host — Deacon or Hostile"]
     SD -. optional replacement input .-> S2
     S2 --> S3["Final QC — sleep + NanoPlot"]
     S1 --> S4["Preprocessing summary — Nextflow collect + Python somatem_report.py"]
@@ -147,7 +147,7 @@ Entry: `somatem taxonomic_profiling` (alias `tax`) selects metagenomic data unle
 | Step | Tool / implementation | Behavior and result |
 |---|---|---|
 | 1 | Nextflow initialization | Parse the input samplesheet and choose the data-type/profiler branch. |
-| 2 | Nextflow + **Deacon**, **NanoPlot**, **Chopper**, **gzip**, **Python** | Run the complete shared preprocessing path: optional host-index reuse/fetch and depletion; independent raw QC; quality/length filtering; final QC; preprocessing HTML summary. |
+| 2 | Nextflow + **Deacon** or **Hostile**, **NanoPlot**, **Chopper**, **gzip**, **Python** | Run the complete shared preprocessing path: optional host-index reuse/fetch and depletion; independent raw QC; quality/length filtering; final QC; preprocessing HTML summary. |
 | 3a, Sylph only | Nextflow path checks; **aria2c** (`SYLPH_DOWNLOAD_DB`) | Reuse the selected `.syldb`; otherwise download a supported standard database. Missing explicitly supplied databases and missing `all` databases fail instead of being downloaded. The default group is prokaryotic. |
 | 3b, LEMUR only | Groovy/Java HTTPS + JSON parsing; **aria2c**, **tar**, **mv** (`LEMUR_DATABASEDOWNLOAD`); shell staging (`LEMUR_STAGE_DB`) | Resolve Zenodo metadata/checksum, obtain/extract the selected database, and stage its reference and taxonomy files. Stored database outputs can be reused. |
 | 3c, Kraken2 only | Nextflow path check, or **aria2c**, **tar**, shell (`KRAKEN2_TAXONOMY_DOWNLOAD_DB`) | Use a supplied existing database or acquire/extract the configured Standard-8 database. |
@@ -166,8 +166,8 @@ Entry: `somatem taxonomic_profiling` (alias `tax`) selects metagenomic data unle
 flowchart TD
     T0["Input / initialization — Nextflow + nf-schema"] --> T1["Raw QC — NanoPlot"]
     T0 --> T2{"Host depletion enabled? — Nextflow"}
-    T2 -->|yes| T3["Reuse/fetch index; filter — Nextflow + Deacon"]
-    T2 -->|no| T4["Quality / length filter — zcat → Chopper → gzip"]
+    T2 -->|yes| T3["Prepare index and filter — Deacon or Hostile"]
+    T2 -->|no| T4["Quality / length filter — gzip -dc → Chopper → gzip"]
     T3 --> T4
     T4 --> T5["Final QC — sleep + NanoPlot"]
     T1 --> T6["Preprocessing summary — Nextflow collect + Python somatem_report.py"]
@@ -208,7 +208,7 @@ Sources: [database dispatch](../subworkflows/local/download_databases.nf), [Sylp
 
 ## Assembly and MAG recovery
 
-Entry: `somatem assembly_mags` (alias `mag`), selecting `analysis_type=assembly`. [SOMATEM](../workflows/somatem.nf) calls [ASSEMBLY_MAGS](../subworkflows/local/assembly_mags.nf) with **cleaned reads**. The local comment calling these “raw reads” does not reflect the caller. First, the shared launch path parses the samplesheet, [preprocessing](#preprocessing) runs NanoPlot, optional Deacon, Chopper and final NanoPlot, and [database preparation](#database-preparation) supplies CheckM2, Bakta and the SingleM metapackage. The table expands the analysis that follows.
+Entry: `somatem assembly_mags` (alias `mag`), selecting `analysis_type=assembly`. [SOMATEM](../workflows/somatem.nf) calls [ASSEMBLY_MAGS](../subworkflows/local/assembly_mags.nf) with **cleaned reads**. The local comment calling these “raw reads” does not reflect the caller. First, the shared launch path parses the samplesheet, [preprocessing](#preprocessing) runs NanoPlot, optional Deacon or Hostile, Chopper and final NanoPlot, and [database preparation](#database-preparation) supplies CheckM2, Bakta and the SingleM metapackage. The table expands the analysis that follows.
 
 The default route uses Flye, iterative binning with three binners, Pigeon candidate selection, DAS Tool consensus, CheckM2 assessment and completeness-gated Bakta annotation. Defaults come from [nextflow.config](../nextflow.config) and [module configuration](../conf/modules.config).
 
@@ -223,20 +223,21 @@ The default route uses Flye, iterative binning with three binners, Pigeon candid
 | A7 | `SAMTOOLS_SORT` — [samtools cat + sort](../modules/nf-core/samtools/sort/main.nf) | Aligned BAM + reference → another sorted BAM and BAI, with `_sorted` prefix. |
 | A8 | `SAMTOOLS_COVERAGE` — [samtools coverage](../modules/nf-core/samtools/coverage/main.nf) | Sorted BAM + assembly → coverage text, with `-m`. This is a reporting side branch; its output is not the input to the binners. |
 | A9a | `PIGEON_ITERATIVE_BINNING` — [Python orchestration](../modules/local/pigeon/iterate/main.nf) | **Default:** joined GFA + assembly + sorted BAM → bounded SemiBin2/MetaBAT2/VAMB candidate loop, Pigeon scoring, selection and optional DAS Tool consensus. Detailed steps below. |
-| A9b | `SEMIBIN_SINGLEEASYBIN` — [SemiBin2](../modules/nf-core/semibin/singleeasybin/main.nf) | **When iterative binning is disabled:** assembly + BAM → one `single_easy_bin` run → compressed bin FASTAs, CSV/TSV tables and optional model. Configured for long reads and `human_gut` pretrained model; an empty environment selects self-supervised training. |
-| A10 | Nextflow channel selection | Iterative + `dastool` → direct DAS Tool bins; iterative + `none` → materialized selected bins; noniterative → SemiBin2 bins. This common bin channel feeds all remaining analyses. |
+| A9b | `SEMIBIN_SINGLEEASYBIN` — [SemiBin2](../modules/nf-core/semibin/singleeasybin/main.nf) | **Mode `semibin2`:** assembly + BAM → one `single_easy_bin` run → compressed bin FASTAs, CSV/TSV tables and optional model. Configured for long reads and `human_gut` pretrained model; an empty environment selects self-supervised training. |
+| A9c | `MULTI_BINNER` | **Mode `multi_binner`** runs the first-pass SemiBin2, MetaBAT2 and VAMB commands once on the joined assembly and sorted BAM. Valid candidate sets feed the shared DAS Tool invocation directly. |
+| A10 | Nextflow channel selection | All three branches emit one metadata/FASTA tuple per sample with MAGs. With DAS Tool enabled the FASTAs come directly from consensus. Iterative mode with consensus disabled uses the selected binner outputs. |
 | A11 | `CHECKM2_PREDICT` — [CheckM2](../modules/nf-core/checkm2/predict/main.nf) | Bins + database → completeness/contamination quality report TSV and CheckM2 output directory. |
 | A12 | `CHECKM2_PARSE` — [Python/pandas parser](../bin/parse_checkm2.py) | CheckM2 report → bin-name/completeness CSV. |
 | A13 | `SINGLEM_PIPE_BINS` — [SingleM `pipe`](../modules/local/singlem/pipe/main.nf) | All selected bins + metapackage → genome OTU CSV; minimum ORF length 300. This branch does not wait for CheckM2 or filter bins by completeness. |
 | A14 | `SINGLEM_APPRAISE` — [SingleM `appraise`](../modules/local/singlem/appraise/main.nf) | Match reads and bins OTU tables by sample → compare recovered bins with read-level diversity → summary text, binned/unbinned OTU CSVs and SVG plot. Uses imperfect matching with sequence identity 0.95. No assembly OTU input is supplied; assembled/unaccounted outputs are optional and not enabled by default. |
-| A15 | `PIGEON` — [pigeon.py](../bin/pigeon.py), gfatools, sourmash, Python/Plotly | Assembly GFA + contigs + final bins → independent post-hoc comparison → sample-prefixed HTML and metrics JSON. Internals are below. |
+| A15 | `PIGEON` — [pigeon.py](../bin/pigeon.py), gfatools, sourmash, Python | Assembly GFA + contigs + final bins → independent post-hoc comparison → sample-prefixed HTML and metrics JSON. Internals are below. |
 | A16 | Nextflow metadata join and filter | Split bins individually; retain sample identity; join CheckM2 completeness by sample and bin name → keep only bins with known completeness ≥80% by default. No contamination threshold is applied here. |
 | A17 | `BAKTA_BAKTA` — [Bakta + bakta_plot](../modules/local/bakta/bakta/main.nf) | Retained bins + Bakta database → input checks, annotation, plots → EMBL/GenBank/GFF3, nucleotide/protein FASTAs, annotation/inference TSVs, JSON/text and PNG/SVG. Missing expected outputs can be replaced with empty placeholder files. |
 | A18 | `ASSEMBLY_MAGS_SUMMARY_REPORT` — [Python somatem_report.py wrapper](../modules/local/somatem_summary_report/main.nf) | Collect samplesheet, assembly info/logs, graph, coverage, binning/selection reports, CheckM2, SingleM/TaxBurst, Pigeon, appraisal, Bakta tables/JSON/PNG and software versions across samples → `assembly_mags_summary_report.html`. |
 
 ```mermaid
 flowchart TD
-    ASTART["Samplesheet initialization — Nextflow / nf-schema"] --> APRE["Shared preprocessing — NanoPlot / optional Deacon / Chopper / Python summary"]
+    ASTART["Samplesheet initialization — Nextflow / nf-schema"] --> APRE["Shared preprocessing — NanoPlot / optional Deacon or Hostile / Chopper / Python summary"]
     ASTART --> ADB["Database preparation — Groovy / aria2c / tar / bakta_db / SingleM data"]
     A0["Cleaned reads + CheckM2/Bakta/SingleM databases"]
     APRE --> A0
@@ -251,10 +252,12 @@ flowchart TD
     A6 --> A7["A7 samtools cat/sort: sorted BAM + BAI"]
     A7 --> A8["A8 samtools coverage: coverage report"]
     A3 --> A8
-    A7 --> A9{"Nextflow: iterative binning enabled?"}
+    A7 --> A9{"Nextflow: MAG binning mode"}
     A3 --> A9
-    A9 -->|"yes: default"| A9a["A9a pigeon_iterate.py: three binners + Pigeon + optional DAS Tool"]
-    A9 -->|no| A9b["A9b SemiBin2 single_easy_bin"]
+    A9 -->|"pigeon (default)"| A9a["A9a pigeon_iterate.py: three binners + Pigeon + optional DAS Tool"]
+    A9 -->|multi_binner| A9c["A9c three single-pass binners + DAS Tool"]
+    A9c --> A10
+    A9 -->|semibin2| A9b["A9b SemiBin2 single_easy_bin"]
     A9a --> A10["A10 Nextflow: choose downstream bins"]
     A9b --> A10
     A10 --> A11["A11 CheckM2 predict: quality report"]
@@ -294,13 +297,14 @@ Source: [pigeon_iterate.py](../bin/pigeon_iterate.py). All these operations run 
 | I3a | SemiBin2 `single_easy_bin` | Current target FASTA + original BAM → candidate bins; use selected environment or self-supervised training. |
 | I3b | `jgi_summarize_bam_contig_depths` → MetaBAT2 | Original BAM → depth table; current target FASTA + depth → candidate bins. The depth calculation occurs for every MetaBAT2 iteration. |
 | I3c | VAMB `bin default` | Stage BAM link/copy → current FASTA + BAM directory → candidate bins; minimum FASTA size setting is 200,000. |
-| I4 | Python + pigeon.py | Failed binner command or no bin FASTAs stops that binner. Successful candidates are scored by Pigeon against the original complete GFA and assembly. Candidate Pigeon calls always skip RocksDB. Pigeon failures are not caught by the binner-error handler. |
+| I4 | Python + pigeon.py | Failed binner command or no bin FASTAs stops that binner. Successful candidates are scored by Pigeon against the original complete GFA and assembly, with Flye's `assembly_info.txt` supplying contig depth and graph paths for PAM. With residual rebinning, the scored candidate is the union of that binner's passes so far. Candidate Pigeon calls always skip RocksDB. Pigeon failures are not caught by the binner-error handler. |
 | I5 | Python exact canonical k-mer comparison | Optional residual rebinning, disabled by default: write poorly explained contigs as the next target, using configured length and unexplained-fraction filters. VAMB is stopped before a residual target is used because it would no longer match the original BAM reference set. |
-| I6 | Python | Default optimization score is `1 - pigeon_loss`. Update per-binner gain/plateau state; stop after two insufficient gains by default, residual exhaustion, maximum iterations, or a supplied `stop_candidate` decision. The current pigeon.py does not emit that decision, so that last branch is a dormant extension point. Default runs change seeds on the complete assembly because residual rebinning is off. |
+| I6 | Python | Default optimization score is `1 - pigeon_loss`, which measures recovery only. `pigeon_selection_score_mode: pam` ranks by PAM (recovery, bin purity and graph closure) and fails if Pigeon reports no PAM score. Update per-binner gain/plateau state; stop after two insufficient gains by default, residual exhaustion, maximum iterations, or a supplied `stop_candidate` decision. The current pigeon.py does not emit that decision, so that last branch is a dormant extension point. Default runs change seeds on the complete assembly because residual rebinning is off. |
 | I7 | Python | Write candidate manifest; choose highest-scoring iteration independently for each binner, breaking ties by bin-explained fraction then earlier iteration; materialize selected-bin links and write selection/trajectory TSVs and selection JSON. This selection uses graph/sketch metrics, before CheckM2. |
-| I8a | Python → DAS Tool with DIAMOND search engine | Default consensus path: decompress/normalize selected bins, create contig-to-bin tables, decompress assembly if necessary, invoke DAS Tool to write consensus bins, then materialize `final_bins` links. No selected candidates is an error. |
+| I7b | Python → [pam.py](../bin/pam.py) | Optional graph recruitment, disabled by default (`pigeon_graph_recruit`): for each selected bin set, add unbinned contigs whose binned graph neighbours all sit in one bin and whose depth fits that bin, keeping the grown set only if PAM does not fall. Results are under `selection/graph_recruited/` and in `iterative_summary.json`. |
+| I8a | Python → DAS Tool with DIAMOND search engine | Default consensus path: decompress/normalize selected bins, create contig-to-bin tables, decompress assembly if necessary, invoke DAS Tool to write consensus bins, then materialize `final_bins` links. An empty set of assignments skips consensus. |
 | I8b | Python | If consensus is `none`, combine the selected binner outputs in `final_bins` with binner-derived filename prefixes. This is a combined collection, not deduplicated consensus. |
-| I9 | Python + optional Plotly | Write iterative summary JSON and HTML report, convergence information and command log. Nextflow emits both final bins and optional direct DAS Tool bins; the workflow chooses the latter under default consensus. |
+| I9 | Python | Write iterative summary JSON and HTML report, convergence information and command log. Nextflow emits both final bins and optional direct DAS Tool bins; the workflow chooses the latter under default consensus. |
 
 ```mermaid
 flowchart TD
@@ -334,12 +338,12 @@ flowchart TD
     I10 -->|none| I13["Python: combine selected bins"]
     I12 --> I14["Python: materialize final-bin links"]
     I13 --> I14
-    I14 --> I15["I9 Python + Plotly: summaries + report + command log"]
+    I14 --> I15["I9 Python: summaries + report + command log"]
 ```
 
 ### Inside each Pigeon analysis
 
-Both candidate scoring and final post-hoc analysis use [pigeon.py](../bin/pigeon.py). It sketches the assembly with sourmash `scripts singlesketch`; extracts graph unitigs with gfatools `asm -u` and, when needed, `gfa2fa`; sketches those unitigs; and sketches all bin FASTAs with sourmash `sketch dna`. Python loads MinHash sets, optionally stores union sets in RocksDB, calculates unitig recovery/overlap, cumulative bin coverage, PAM and adaptive Pigeon loss, and writes metrics JSON, loss-profile TSV and a Plotly HTML report. Configured sketch defaults are k=17, scaled=1000 and seed=42. Candidate calls disable RocksDB; the final pass permits it if installed. Nextflow publishes the final pass's prefixed HTML/JSON, not every internal file.
+Both candidate scoring and final post-hoc analysis use [pigeon.py](../bin/pigeon.py). It sketches the assembly with sourmash `scripts singlesketch`; extracts graph unitigs with gfatools `asm -u` and, when needed, `gfa2fa`; sketches those unitigs; and sketches all bin FASTAs with sourmash `sketch dna`. Python loads MinHash sets, optionally stores union sets in RocksDB, calculates unitig recovery/overlap, cumulative bin coverage and adaptive Pigeon loss, computes PAM with [pam.py](../bin/pam.py) (recovery, depth and composition coherence, graph closure, with a length-band ledger and per-bin rows under `pam_detail`), and writes metrics JSON, loss-profile TSV and a self-contained HTML report (inline SVG, built by [pigeon_html.py](../bin/pigeon_html.py), no network access needed to open it). Configured sketch defaults are k=17, scaled=1000 and seed=42. Candidate calls disable RocksDB; the final pass permits it if installed. Nextflow publishes the final pass's prefixed HTML/JSON, not every internal file.
 
 ```mermaid
 flowchart TD
@@ -355,18 +359,12 @@ flowchart TD
     P8 -->|no| P10["Python: recovery, overlap, PAM and loss metrics"]
     P9 --> P10
     P10 --> P11["Python: metrics JSON + loss-profile TSV"]
-    P10 --> P12["Python / Plotly: report HTML"]
+    P10 --> P12["Python: report HTML"]
 ```
 
-Published result families include `binning/iterative/` or `binning/semibin2/`, `mapping/`, `quality/`, `annotation/`, `pigeon/`, `taxonomic_profiling/`, `assembly_mags/` and `summary_reports/` under the configured output directory. Exact paths are defined by each module, and workflow-emitted artifacts are not always copied by its publication patterns.
+Each sample has a run manifest and final contig membership table under `binning/benchmark/<sample>/`. Flye publishes its compressed FASTA and GFA under `assembly/<sample>/`. Separate result directories hold the binning outputs, mapping, CheckM2, SingleM, Bakta and post-hoc Pigeon results. The benchmark guide lists the paths and parameter scope. [MAG binning benchmark](mag-binning-benchmark.md)
 
-Source-visible limitations to preserve when reading this diagram:
-
-- [Flye](../modules/nf-core/flye/main.nf) emits `.fasta.gz` and `.gfa.gz`, while its publication patterns match `.fasta` and `.gfa`. Their downstream channel use is clear; copying the compressed artifacts to the published assembly directory is not established by those patterns.
-- [Bakta's preflight](../modules/local/bakta/bakta/main.nf) searches for FASTA headers directly with `grep`, without gzip decompression. Plain SemiBin2 emits compressed bins, so that alternative route has an apparent input-compatibility issue. Missing Bakta artifacts may also be empty placeholders, so file existence alone does not demonstrate successful annotation or plotting.
-- [Pigeon configuration](../conf/modules.config) passes `--skip_db` when `pigeon_skip_db` is enabled, whereas [pigeon.py](../bin/pigeon.py) accepts `--skip-db`. The default false value avoids that option mismatch.
-- Iterative SemiBin2 does not receive the `--sequencing-type long_reads` argument configured for the standalone SemiBin2 process. These are different invocations despite using the same binner.
-- Several alignment/quality module calls consume separate queue channels without explicitly joining sample identities. The assembly-to-binning and graph-artifact joins are explicit; correct per-sample pairing at every other call was not runtime-validated.
+The standalone SemiBin2 module uses `--sequencing-type long_reads`. Both consensus modes use the existing iterative controller's SemiBin2 invocation and the same Conda environment.
 
 ## Isolate analysis
 
@@ -481,9 +479,9 @@ flowchart TD
     VER["Tool version files from executed processes"] --> REPORT
 ```
 
-**Defaults and branch details.** [Current configuration](../nextflow.config) selects four Autocycler subsets and all five assemblers (`flye,myloasm,metamdbg,canu,hifiasm`), producing 20 candidate assemblies per sample when every task succeeds. Assembly runs in both long-read-only and hybrid modes; `--hybrid_assembly true` additionally enables short-read polishing. Hybrid polishing and optional BTyper3 are off by default; Polypolish and Pypolca are enabled within the hybrid branch. Bakta's isolate defaults skip small-ORF searching through [module configuration](../conf/modules.config). Kraken2 saves read assignments but not classified/unclassified FASTQs by default. The normal route is long reads → assemblies from each selected assembler → Autocycler consensus → final FASTA → parallel quality/annotation/plasmid analysis, with read classification alongside assembly.
+**Defaults and branch details.** [Current configuration](../nextflow.config) selects four Autocycler subsets and all five assemblers (`flye,myloasm,metamdbg,canu,hifiasm`), producing 20 candidate assemblies per sample when every task succeeds. Assembly runs in both long-read-only and hybrid modes; `--hybrid_assembly true` additionally enables short-read polishing. Hybrid polishing and optional BTyper3 are off by default; Polypolish and Pypolca are enabled within the hybrid branch. Bakta's isolate defaults skip small-ORF searching through [module configuration](../conf/modules.config) and use single-genome gene calling; `--meta` is passed only outside the isolate route. Kraken2 saves read assignments but not classified/unclassified FASTQs by default. The normal route is long reads → assemblies from each selected assembler → Autocycler consensus → final FASTA → parallel quality/annotation/plasmid analysis, with read classification alongside assembly.
 
-Choose a subset with `--autocycler_assemblers flye,canu,hifiasm`; unknown names and empty selections fail early. For ONT R10, use `--autocycler_read_type ont_r10` (the effective default). For PacBio HiFi, use `--autocycler_read_type pacbio_hifi`. When unset, the read type is inferred from `autocycler_flye_mode` or `flye_mode`. An explicit `autocycler_flye_mode` overrides Flye's mode. ONT R9 / PacBio CLR require selecting `flye,canu`; the other three integrations expect high-accuracy reads. Each assembler accepts extra options through `--autocycler_<assembler>_args`. Canu runs locally inside its Nextflow task, with its thread and memory limits set from the task resources. Running all five tools increases compute use; each has a separate Conda environment with minimum-version (`>=`) dependency constraints.
+Choose a subset with `--autocycler_assemblers flye,canu,hifiasm`; unknown names and empty selections fail early. For ONT R10, use `--autocycler_read_type ont_r10` (the effective default). For PacBio HiFi, use `--autocycler_read_type pacbio_hifi`. When unset, the read type is inferred from `autocycler_flye_mode` or `flye_mode`; with `sequencing_technology` set to `pacbio` and no PacBio Flye mode given, it defaults to `pacbio_hifi`. An explicit `autocycler_flye_mode` overrides Flye's mode. ONT R9 / PacBio CLR require selecting `flye,canu`; the other three integrations expect high-accuracy reads. Each assembler accepts extra options through `--autocycler_<assembler>_args`. Canu runs locally inside its Nextflow task, with its thread and memory limits set from the task resources. Running all five tools increases compute use; each has a separate Conda environment with minimum-version (`>=`) dependency constraints.
 
 For ONT R10 hybrid input:
 
@@ -516,7 +514,7 @@ While consensus runs, output streams to `.command.log` in its task work director
 **Source-observed limitations.**
 
 - The standard CSV reader copies neither `shortread_depth`, `short_read_depth`, nor `illumina_depth` into metadata. Its Pypolca depth gate therefore normally sees unknown depth and allows the sample; it does not compute short-read coverage. Metadata supplied directly by another caller can activate the gate. [Parser](../subworkflows/local/utils_nfcore_somatem_pipeline/main.nf), [gate](../subworkflows/local/isolate_analysis.nf).
-- The isolate database route invokes the fixed Standard-8 download process even when `kraken2_db` is configured; the custom-database selection is implemented in the taxonomic-profiling route only. CheckM2 and Bakta download processes are also invoked by this route; resume/caching behavior is separate from that source-level fact. [Database routing](../subworkflows/local/download_databases.nf).
+- The isolate database route uses `kraken2_db` when it is configured and otherwise invokes the Standard-8 download process. CheckM2 and Bakta download processes are also invoked by this route; resume/caching behavior is separate from that source-level fact. [Database routing](../subworkflows/local/download_databases.nf).
 - The settings named `assembler` and `shortread_mapper` do not switch implementations in this traced workflow: consensus uses Autocycler and short-read mapping uses BWA. `autocycler_assemblers` selects the candidate assemblers. The `species` input is passed through assembly inputs but is not used by the called assembly commands. [Workflow](../subworkflows/local/isolate_analysis.nf).
 - Empty Bakta placeholder outputs are permitted, so an emitted filename alone does not establish successful annotation plotting or populated content. [Bakta module](../modules/local/bakta/bakta/main.nf).
 - Samples with every expected candidate stream immediately to consensus. An ignored assembler failure leaves a partial group waiting until the assembly channel closes; samples with no emitted candidate are also handled then. Optional polishing fallbacks similarly wait for the polishing channel to close. Removing these barriers would require task completion records. [Workflow](../subworkflows/local/isolate_analysis.nf).
@@ -653,8 +651,8 @@ Entry: `somatem genome_dynamics` (alias `dynamics`) selects `analysis_type=genom
 | Step | Tool / implementation | Behavior and result |
 |---|---|---|
 | 1 | Nextflow initialization | Parse the time-series samplesheet/read tuples. |
-| 2 | **Deacon** + Nextflow, optional | Reuse/fetch the host index and deplete host reads if enabled. |
-| 3 | **NanoPlot**, **zcat → Chopper → gzip**, **NanoPlot**, **Python** | Complete the shared preprocessing path: raw QC runs independently; filtered reads feed final QC and the preprocessing summary. |
+| 2 | **Deacon** or **Hostile** + Nextflow, optional | Prepare the selected host index and deplete host reads if enabled. |
+| 3 | **NanoPlot**, **gzip -dc → Chopper → gzip**, **NanoPlot**, **Python** | Complete the shared preprocessing path: raw QC runs independently; filtered reads feed final QC and the preprocessing summary. |
 | 4 | Nextflow `map → collect → flatten → map` | Discard per-sample metadata, gather all clean read paths, flatten them, and assign `[id: multiple, single_end: true]`. A `.view()` also prints this collected tuple. There is no explicit chronological sorting in this subworkflow. |
 | 5 | **Rhea** (`RHEA`) | Invoke one external `rhea` process on the full read-path list. Declared outputs include the `metaflye` directory/GFA, Bandage metadata, base-pair counts, edge/node coverage, normalized coverage, logs, structural-variant TSV, and GAF files. |
 | 6 | **Bandage image**, twice (`BANDAGE_IMAGE`) | Render the Rhea graph as PNG and SVG. The generic module also supports decompression via `zcat` and cleanup of the temporary uncompressed file for a gzipped GFA, although Rhea supplies an uncompressed GFA here. |
@@ -665,8 +663,8 @@ Entry: `somatem genome_dynamics` (alias `dynamics`) selects `analysis_type=genom
 flowchart TD
     G0["Input / initialization — Nextflow + nf-schema"] --> G1["Raw QC — NanoPlot"]
     G0 --> G2{"Host depletion enabled? — Nextflow"}
-    G2 -->|yes| G3["Reuse/fetch index; deplete — Nextflow + Deacon"]
-    G2 -->|no| G4["Quality / length filter — zcat → Chopper → gzip"]
+    G2 -->|yes| G3["Prepare index and deplete — Deacon or Hostile"]
+    G2 -->|no| G4["Quality / length filter — gzip -dc → Chopper → gzip"]
     G3 --> G4
     G4 --> G5["Final QC — sleep + NanoPlot"]
     G1 --> G6["Preprocessing summary — Nextflow collect + Python somatem_report.py"]
@@ -694,7 +692,7 @@ flowchart TD
 | Step / branch | Tool | Behavior |
 |---|---|---|
 | D1 | Bash → Nextflow | Launch the standalone database entry with the repository configuration. No samplesheet is read. |
-| D2, eligible host depletion | Nextflow path check or Deacon `index fetch` | Reuse an existing index path or fetch the configured host index. Excluded for isolate and SeqScreen. |
+| D2, eligible host depletion | Nextflow, minimap2 or Deacon `index fetch` | Reuse a supplied index, build a Hostile index from the host FASTA, or fetch the configured Deacon index. Excluded for isolate and SeqScreen. |
 | D3a, 16S | OSF client → shell `mkdir`/`mv` | Fetch Emu sequence/taxonomy files, then stage a database directory. |
 | D3b, Sylph | Nextflow path check or aria2c | Reuse the selected `.syldb` or download a supported standard group database. A missing custom or `all` database causes an error. |
 | D3c, LEMUR/MAGNET | Groovy/Java HTTPS and JSON → aria2c → tar → shell staging | Read Zenodo metadata, verify download checksum, extract and stage LEMUR files. |
@@ -709,7 +707,7 @@ flowchart TD
 ```mermaid
 flowchart TD
     D1["D1 CLI and config — Bash / Nextflow"] --> H{"Eligible host depletion? — Nextflow"}
-    H -->|yes| D2["D2 Existing path or index fetch — Nextflow / Deacon"]
+    H -->|yes| D2["D2 Prepare selected host index — Nextflow / minimap2 / Deacon"]
     D1 --> A{"Analysis type — Nextflow"}
     A -->|taxonomic profiling| T{"Data type / profiler — Nextflow"}
     T -->|16S| E["D3a Fetch files — OSF client"]
@@ -827,7 +825,7 @@ These 15 standalone `.nf` harnesses are separate from the nine CLI commands. Eac
 | [agb_test.nf](../test-modules/agb_test.nf) | Nextflow wraps an assembly directory in metadata → `AGB` wrapper, Python/AGB | Passes empty graph/info channels; differs from production GFA/GV/info wiring. |
 | [bandage_test.nf](../test-modules/bandage_test.nf) | Tuple helper for graph and color CSV → `BANDAGENG_IMAGE`, BandageNG | Production genome dynamics calls the separate Bandage module. |
 | [centrifuger-test.nf](../test-modules/centrifuger-test.nf) | Nextflow read/database/thread channels → `centrifuger` | Centrifuger is a test-only alternative here; SeqScreen uses Centrifuge. |
-| [chopper_test.nf](../test-modules/chopper_test.nf) | Tuple helper + empty contaminant reference → zcat/Chopper/gzip | No raw/final NanoPlot branch. |
+| [chopper_test.nf](../test-modules/chopper_test.nf) | Tuple helper + empty contaminant reference → gzip -dc/Chopper/gzip | No raw/final NanoPlot branch. |
 | [deacon_test.nf](../test-modules/deacon_test.nf) | Tuple helper; Deacon index fetch → Deacon filter | Fetches the configured index directly. |
 | [emu_test.nf](../test-modules/emu_test.nf) | OSF database download → attempted shell staging → Nextflow print | References nonexistent `emu_db_files`; module output is `db_files`. Emu abundance call is commented out. |
 | [ensemble-test.nf](../test-modules/ensemble-test.nf) | Tuple helper → Ganon and Kraken2 in parallel | No ensemble reconciliation step is implemented in the harness. |
@@ -855,7 +853,7 @@ flowchart TD
         CE0["Reads, DB, threads — Nextflow channels"] --> CE1["Classify — Centrifuger"]
     end
     subgraph CHOPTEST["chopper_test.nf"]
-        CH0["Read tuple and empty contaminant reference — Nextflow"] --> CH1["Filter — zcat / Chopper / gzip"]
+        CH0["Read tuple and empty contaminant reference — Nextflow"] --> CH1["Filter — gzip -dc / Chopper / gzip"]
     end
     subgraph DEACTEST["deacon_test.nf"]
         DE0["Read tuple — Nextflow helper"] --> DE2["Deplete host — Deacon filter"]

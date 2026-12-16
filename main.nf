@@ -76,6 +76,15 @@ workflow {
     def outdir = params.outdir
     def reportSuffix = params.trace_report_suffix
 
+    if (params.somatem_budget_local_executor) {
+        log.info "Local executor budget: ${params.somatem_local_cpus} CPUs, ${params.somatem_local_memory} " +
+            "(Slurm request ${params.somatem_slurm_memory_mib ?: 'none'} MiB, cgroup limit ${params.somatem_cgroup_memory_mib ?: 'none'} MiB, " +
+            "Java sees ${params.somatem_detected_cpus} CPUs and ${params.somatem_detected_memory_mib} MiB)"
+        if (params.somatem_slurm_cpus && !params.somatem_slurm_memory_mib && !params.somatem_cgroup_memory_mib && !params.max_memory_gb) {
+            log.warn "No Slurm memory request or cgroup limit was found for this job, so the memory budget comes from what Java sees. Set --max_memory_gb if the job has less."
+        }
+    }
+
     //
     // SUBWORKFLOW: Run initialisation tasks
     //
